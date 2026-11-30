@@ -3,7 +3,7 @@ function run_zmat_test(tests)
 % run_zmat_test
 %   or
 % run_zmat_test(tests)
-% run_zmat_test({'c','d','err','special'})
+% run_zmat_test({'c','d','err','special','labelac'})
 %
 % Unit testing for ZMat toolbox
 %
@@ -16,6 +16,7 @@ function run_zmat_test(tests)
 %         'd':  decompression
 %         'err':  error handling
 %         'special': special matrix types (sparse, diagonal, permutation, range)
+%         'labelac': the labelac codec for label arrays
 %
 % license:
 %     BSD or GPL version 3, see LICENSE_{BSD,GPLv3}.txt files for details
@@ -24,7 +25,7 @@ function run_zmat_test(tests)
 %
 
 if (nargin == 0)
-    tests = {'c', 'd', 'err', 'special'};
+    tests = {'c', 'd', 'err', 'special', 'labelac'};
 end
 
 %%
@@ -286,5 +287,35 @@ if (ismember('special', tests))
         end
     else
         fprintf(1, 'SKIP: diagonal, permutation, and range tests are Octave only\n');
+    end
+end
+
+%%
+if (ismember('labelac', tests))
+    fprintf(sprintf('%s\n', char(ones(1, 79) * 61)));
+    fprintf('Test labelac\n');
+    fprintf(sprintf('%s\n', char(ones(1, 79) * 61)));
+
+    % the bytes jdai and pyjdata write for the same arrays (memory order: the first dimension fastest)
+    test_zmat('labelac (2-D mask)', 'labelac', uint8(magic(6) > 18), [1 1 6 6 36 2 0 1 1 200 255 211 93 57 173 181 220]);
+    test_zmat('labelac (uint16 labels)', 'labelac', uint16(magic(4)) * 100, [1 2 4 4 16 16 100 0 200 0 44 1 144 1 244 1 88 2 188 2 32 3 132 3 232 3 76 4 176 4 20 5 120 5 220 5 64 6 1 144 255 11 0 111 166 123 251 85 247 36 166 218 169 181 254 153 86 62 253]);
+    test_zmat('labelac (one value)', 'labelac', zeros(3, 4, 'uint8'), [1 1 3 4 12 1 0]);
+
+    % round trips: types, shapes, values that are not small
+    [x, y, z] = ndgrid(1:40, 1:32, 1:24);
+    seg = uint8((x - 20) .^ 2 + (y - 16) .^ 2 + (z - 12) .^ 2 < 100) + uint8(x > 30) * 2;
+    test_zmat_roundtrip('labelac 3-D uint8', seg, 0, 'labelac');
+    test_zmat_roundtrip('labelac 3-D logical', seg > 0, 0, 'labelac');
+    test_zmat_roundtrip('labelac int32 large values', int32(seg) * 100000 - 7, 0, 'labelac');
+    test_zmat_roundtrip('labelac uint64', uint64(seg) * 2^40, 0, 'labelac');
+    test_zmat_roundtrip('labelac row vector', uint8(mod(1:1000, 7) > 3), 0, 'labelac');
+
+    % bytes with their element size and shape ('typesize', 'dims') give the array's own stream
+    v = uint16(seg) * 3;
+    zb = zmat(typecast(v(:)', 'uint8'), 1, 'labelac', 'typesize', 2, 'dims', [40 32]);
+    if (isequal(zb, zmat(v, 1, 'labelac')))
+        fprintf(1, 'Testing labelac typesize and dims: ok\n');
+    else
+        warning('Test labelac typesize and dims: failed');
     end
 end

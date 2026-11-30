@@ -17,6 +17,7 @@
 **     - lz4 and lz4hc : real-time compression based on LZ4 and LZ4HC algorithms
 **     - zstd : ZStandard compression algorithm
 **     - blosc2{blosclz,lz4,lz4hc,zlib,zstd}: blosc2 multi-threading meta-compressor/decompressors
+**     - labelac: label arrays (segmentations, masks) with 3-D neighbour contexts and rANS (experimental)
 **     - base64        : base64 encoding and decoding
 **
 **  ZMat is part of the NeuroJSON project (https://neurojson.org)
@@ -82,10 +83,12 @@ extern "C"
  * 10: blosc2lz4hc
  * 11: blosc2zlib
  * 12: blosc2zstd
+ * 13: xz
+ * 14: labelac (label arrays: segmentations, masks; experimental)
  * -1: unknown
  */
 
-typedef enum TZipMethod {zmZlib, zmGzip, zmBase64, zmLzip, zmLzma, zmLz4, zmLz4hc, zmZstd, zmBlosc2Blosclz, zmBlosc2Lz4, zmBlosc2Lz4hc, zmBlosc2Zlib, zmBlosc2Zstd, zmXz, zmUnknown = -1} TZipMethod;
+typedef enum TZipMethod {zmZlib, zmGzip, zmBase64, zmLzip, zmLzma, zmLz4, zmLz4hc, zmZstd, zmBlosc2Blosclz, zmBlosc2Lz4, zmBlosc2Lz4hc, zmBlosc2Zlib, zmBlosc2Zstd, zmXz, zmLabelac, zmUnknown = -1} TZipMethod;
 
 /**
  * @brief advanced ZMat parameters needed for blosc2 metacompressor
@@ -113,6 +116,29 @@ typedef union TZMatFlags {
  *            negative interger: set compression level (-1, less, to -9, more compression).
  * @return return the coarse grained zmat error code; detailed error code is in ret.
  */
+
+/**
+ * @brief labelac (experimental): compress a label array (a segmentation, parcellation or mask)
+ *
+ * Each element is predicted from its neighbours along the three fastest-varying dimensions and
+ * coded with adaptive counts and interleaved rANS: lossless, bit-exact, typically half the size
+ * of xz on segmentations; the format is jdai's (https://github.com/NeuroJSON/jdai).
+ *
+ * @param[in] inputstr: n bytes of es-byte little-endian elements (es 1, 2, 4 or 8; at most 65536
+ *            distinct values)
+ * @param[in] nx, ny: the fastest-varying dimension and the next (a shape that does not divide the
+ *            element count is coded as one row); zmat_run codes its input as one row, with
+ *            typesize (when 1, 2, 4 or 8 and dividing the input) as es
+ * @param[out] outputbuf: the stream (malloc'ed), outputsize its length
+ * @return 0, -1 bad input, -2 more than 65536 distinct values, -3 no memory
+ */
+int zmat_labelac_encode(const unsigned char* inputstr, size_t n, int es, size_t nx, size_t ny, unsigned char** outputbuf, size_t* outputsize);
+
+/**
+ * @brief labelac: decompress a stream into its elements' bytes (malloc'ed)
+ * @return 0, -1 a malformed stream, -3 no memory
+ */
+int zmat_labelac_decode(const unsigned char* inputstr, size_t n, unsigned char** outputbuf, size_t* outputsize);
 
 int zmat_run(const size_t inputsize, unsigned char* inputstr, size_t* outputsize, unsigned char** outputbuf, const int zipid, int* ret, const int iscompress);
 

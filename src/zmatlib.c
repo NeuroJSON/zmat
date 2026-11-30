@@ -361,6 +361,25 @@ int zmat_run(const size_t inputsize, unsigned char* inputstr, size_t* outputsize
     unsigned int nthread = (flags.param.nthread <= 0) ? 1 : (unsigned int)flags.param.nthread;
     (void)nthread;
 
+    if (zipid == zmLabelac) {
+        /**
+          * labelac: the input as one row of typesize-byte elements (when typesize divides it)
+          */
+        int es = flags.param.typesize;
+
+        if (es != 1 && es != 2 && es != 4 && es != 8) {
+            es = 1;
+        }
+
+        if (inputsize % (size_t)es) {
+            es = 1;
+        }
+
+        *ret = clevel ? zmat_labelac_encode(inputstr, inputsize, es, inputsize / (size_t)es, 1, outputbuf, outputsize)
+               : zmat_labelac_decode(inputstr, inputsize, outputbuf, outputsize);
+        return *ret ? -4 : 0;
+    }
+
     if (clevel) {
         /**
           * perform compression or encoding
@@ -2734,3 +2753,852 @@ int miniz_gzip_uncompress(void* in_data, size_t in_len,
     return 0;
 }
 #endif
+
+
+/***************************************************************************//**
+ * labelac (experimental): a lossless codec for label arrays (segmentations,
+ * parcellations, masks): 3-D neighbour contexts, adaptive counts and
+ * interleaved rANS. The same format and bytes as jdai's src/labelac.cpp, which
+ * documents the stream; in brief:
+ *
+ *   stream: 1, varint es, nx, ny, count, K, K values (es bytes each, ascending),
+ *           then (K > 1) varint N, N uint32 final rANS states, uint16 words
+ *   model:  element i's context is the symbols of i-1, i-nx and i-nx*ny (along
+ *           x, y, z = the fastest, next and remaining dimensions; 0 outside);
+ *           elements are coded in planes x+y+z, each plane with the counts from
+ *           before it; a new context starts at 1 + 128 for each neighbour's label,
+ *           a coded symbol adds 128, a context is halved while its total > 65535;
+ *           tables f = 1 + c (65536-K) / T, the rest to the largest count
+ *   coder:  rANS, states in [2^16, 2^32), 16-bit words, position j in lane j % N
+ ******************************************************************************/
+
+#define LAC_M      65536ULL
+#define LAC_LOW    65536ULL
+#define LAC_INC    128ULL
+#define LAC_VOTE   128ULL
+#define LAC_LIMIT  65535ULL
+#define LAC_MAXSYM 65536
+#define LAC_LANES  256
+
+typedef struct {
+    unsigned char* p;
+    size_t n, cap;
+} lac_buf;
+
+static int lac_put(lac_buf* b, const void* src, size_t n) {
+    if (b->n + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        unsigned char* q;
+
+        while (cap < b->n + n) {
+            cap *= 2;
+        }
+
+        q = (unsigned char*)realloc(b->p, cap);
+
+        if (!q) {
+            return -1;
+        }
+
+        b->p = q;
+        b->cap = cap;
+    }
+
+    memcpy(b->p + b->n, src, n);
+    b->n += n;
+    return 0;
+}
+
+static int lac_varint(lac_buf* b, unsigned long long v) {
+    unsigned char c[10];
+    int k = 0;
+
+    while (v >= 0x80) {
+        c[k++] = (unsigned char)(v | 0x80);
+        v >>= 7;
+    }
+
+    c[k++] = (unsigned char)v;
+    return lac_put(b, c, (size_t)k);
+}
+
+static int lac_getvarint(const unsigned char* p, size_t n, size_t* at, unsigned long long* v) {
+    int shift;
+    *v = 0;
+
+    for (shift = 0; shift < 64; shift += 7) {
+        unsigned char c;
+
+        if (*at >= n) {
+            return -1;
+        }
+
+        c = p[(*at)++];
+        *v |= (unsigned long long)(c & 0x7F) << shift;
+
+        if (!(c & 0x80)) {
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+static unsigned long long lac_value(const unsigned char* p, int es) {
+    unsigned long long v = 0;
+    int b;
+
+    for (b = 0; b < es; b++) {
+        v |= (unsigned long long)p[b] << (8 * b);
+    }
+
+    return v;
+}
+
+/* the wavefront order: positions of each plane x+y+z, increasing index within it */
+typedef struct {
+    size_t nx, ny, count, nplane;
+    size_t* order;                  /* position -> element */
+    size_t* plane;                  /* plane t: positions [plane[t], plane[t+1]) */
+} lac_geom;
+
+static size_t lac_t(const lac_geom* g, size_t i) {
+    return i % g->nx + (i / g->nx) % g->ny + i / (g->nx * g->ny);
+}
+
+static int lac_geom_init(lac_geom* g, size_t nx, size_t ny, size_t count) {
+    size_t nz = count / (nx * ny), i, t;
+    size_t* fill;
+    g->nx = nx;
+    g->ny = ny;
+    g->count = count;
+    g->nplane = (nx - 1) + (ny - 1) + (nz ? nz - 1 : 0) + 1;
+    g->plane = (size_t*)calloc(g->nplane + 1, sizeof(size_t));
+    g->order = (size_t*)malloc(count * sizeof(size_t));
+    fill = (size_t*)malloc(g->nplane * sizeof(size_t));
+
+    if (!g->plane || !g->order || !fill) {
+        free(fill);
+        return -1;
+    }
+
+    for (i = 0; i < count; i++) {
+        g->plane[lac_t(g, i) + 1]++;
+    }
+
+    for (t = 1; t <= g->nplane; t++) {
+        g->plane[t] += g->plane[t - 1];
+    }
+
+    memcpy(fill, g->plane, g->nplane * sizeof(size_t));
+
+    for (i = 0; i < count; i++) {
+        g->order[fill[lac_t(g, i)]++] = i;
+    }
+
+    free(fill);
+    return 0;
+}
+
+static void lac_geom_free(lac_geom* g) {
+    free(g->order);
+    free(g->plane);
+}
+
+static void lac_context(const lac_geom* g, const unsigned int* sym, size_t i, unsigned int* l, unsigned int* u, unsigned int* f) {
+    *l = (i % g->nx) ? sym[i - 1] : 0;
+    *u = ((i / g->nx) % g->ny) ? sym[i - g->nx] : 0;
+    *f = (i >= g->nx * g->ny) ? sym[i - g->nx * g->ny] : 0;
+}
+
+/* the adaptive counts of the contexts met so far, their per-plane tables */
+typedef struct {
+    unsigned int k;
+    size_t nctx, cap;
+    unsigned long long* counts;     /* k per context */
+    unsigned int* freq;             /* k per context */
+    unsigned int* start;            /* k per context */
+    size_t* stamp;                  /* the plane (+1) of a context's table */
+    size_t* touch;                  /* the plane (+1) a context was last counted in */
+    int* dense;                     /* context id -> index (small alphabets) */
+    unsigned long long* hkeys;      /* open addressing (large alphabets): id + 1, 0 empty */
+    unsigned int* hvals;
+    size_t hcap;
+    unsigned int* touched;
+    size_t ntouched, touchcap;
+} lac_model;
+
+static int lac_model_init(lac_model* m, unsigned int k) {
+    unsigned long long ids = (unsigned long long)k * k * k;
+    memset(m, 0, sizeof(*m));
+    m->k = k;
+
+    if (ids <= (1u << 22)) {
+        size_t i;
+        m->dense = (int*)malloc((size_t)ids * sizeof(int));
+
+        if (!m->dense) {
+            return -1;
+        }
+
+        for (i = 0; i < (size_t)ids; i++) {
+            m->dense[i] = -1;
+        }
+    } else {
+        m->hcap = 1u << 16;
+        m->hkeys = (unsigned long long*)calloc(m->hcap, sizeof(unsigned long long));
+        m->hvals = (unsigned int*)malloc(m->hcap * sizeof(unsigned int));
+
+        if (!m->hkeys || !m->hvals) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+static void lac_model_free(lac_model* m) {
+    free(m->counts);
+    free(m->freq);
+    free(m->start);
+    free(m->stamp);
+    free(m->touch);
+    free(m->dense);
+    free(m->hkeys);
+    free(m->hvals);
+    free(m->touched);
+}
+
+static size_t lac_hash(unsigned long long id, size_t cap) {
+    id ^= id >> 33;
+    id *= 0xff51afd7ed558ccdULL;
+    id ^= id >> 33;
+    return (size_t)(id & (cap - 1));
+}
+
+static int lac_hash_grow(lac_model* m) {
+    size_t ncap = m->hcap * 2, i;
+    unsigned long long* nk = (unsigned long long*)calloc(ncap, sizeof(unsigned long long));
+    unsigned int* nv = (unsigned int*)malloc(ncap * sizeof(unsigned int));
+
+    if (!nk || !nv) {
+        free(nk);
+        free(nv);
+        return -1;
+    }
+
+    for (i = 0; i < m->hcap; i++) {
+        if (m->hkeys[i]) {
+            size_t h = lac_hash(m->hkeys[i] - 1, ncap);
+
+            while (nk[h]) {
+                h = (h + 1) & (ncap - 1);
+            }
+
+            nk[h] = m->hkeys[i];
+            nv[h] = m->hvals[i];
+        }
+    }
+
+    free(m->hkeys);
+    free(m->hvals);
+    m->hkeys = nk;
+    m->hvals = nv;
+    m->hcap = ncap;
+    return 0;
+}
+
+/* the index of context (l, u, f), made (counts 1, plus the votes) when first met; -1: no memory */
+static long long lac_ctx(lac_model* m, unsigned int l, unsigned int u, unsigned int f) {
+    unsigned long long id = ((unsigned long long)l * m->k + u) * m->k + f;
+    size_t h = 0, c, s;
+    int* slot = NULL;
+    unsigned long long* row;
+
+    if (m->dense) {
+        slot = &m->dense[id];
+
+        if (*slot >= 0) {
+            return *slot;
+        }
+    } else {
+        h = lac_hash(id, m->hcap);
+
+        while (m->hkeys[h]) {
+            if (m->hkeys[h] == id + 1) {
+                return m->hvals[h];
+            }
+
+            h = (h + 1) & (m->hcap - 1);
+        }
+    }
+
+    if (m->nctx == m->cap) {
+        size_t cap = m->cap ? m->cap * 2 : 1024;
+        void *a = realloc(m->counts, cap * m->k * sizeof(unsigned long long)), *b, *cc, *d, *e;
+
+        if (!a) {
+            return -1;
+        }
+
+        m->counts = (unsigned long long*)a;
+        b = realloc(m->freq, cap * m->k * sizeof(unsigned int));
+
+        if (!b) {
+            return -1;
+        }
+
+        m->freq = (unsigned int*)b;
+        cc = realloc(m->start, cap * m->k * sizeof(unsigned int));
+
+        if (!cc) {
+            return -1;
+        }
+
+        m->start = (unsigned int*)cc;
+        d = realloc(m->stamp, cap * sizeof(size_t));
+
+        if (!d) {
+            return -1;
+        }
+
+        m->stamp = (size_t*)d;
+        e = realloc(m->touch, cap * sizeof(size_t));
+
+        if (!e) {
+            return -1;
+        }
+
+        m->touch = (size_t*)e;
+        m->cap = cap;
+    }
+
+    c = m->nctx++;
+    row = m->counts + c * m->k;
+
+    for (s = 0; s < m->k; s++) {
+        row[s] = 1;
+    }
+
+    row[l] += LAC_VOTE;
+    row[u] += LAC_VOTE;
+    row[f] += LAC_VOTE;
+    m->stamp[c] = 0;
+    m->touch[c] = 0;
+
+    if (slot) {
+        *slot = (int)c;
+    } else {
+        m->hkeys[h] = id + 1;
+        m->hvals[h] = (unsigned int)c;
+
+        if (m->nctx * 2 > m->hcap && lac_hash_grow(m)) {
+            return -1;
+        }
+    }
+
+    return (long long)c;
+}
+
+/* context c's quantized table for plane t (once per plane) */
+static void lac_table(lac_model* m, size_t c, size_t t) {
+    const unsigned long long* row = m->counts + c * m->k;
+    unsigned int* fr = m->freq + c * m->k;
+    unsigned int* st = m->start + c * m->k;
+    unsigned long long tot = 0, sum = 0;
+    unsigned int s, big = 0, acc = 0;
+
+    if (m->stamp[c] == t + 1) {
+        return;
+    }
+
+    m->stamp[c] = t + 1;
+
+    for (s = 0; s < m->k; s++) {
+        tot += row[s];
+        big = row[s] > row[big] ? s : big;
+    }
+
+    for (s = 0; s < m->k; s++) {
+        fr[s] = (unsigned int)(1 + row[s] * (LAC_M - m->k) / tot);
+        sum += fr[s];
+    }
+
+    fr[big] += (unsigned int)(LAC_M - sum);
+
+    for (s = 0; s < m->k; s++) {
+        st[s] = acc;
+        acc += fr[s];
+    }
+}
+
+static int lac_add(lac_model* m, size_t c, unsigned int s, size_t t) {
+    m->counts[c * m->k + s] += LAC_INC;
+
+    if (m->touch[c] != t + 1) {
+        m->touch[c] = t + 1;
+
+        if (m->ntouched == m->touchcap) {
+            size_t cap = m->touchcap ? m->touchcap * 2 : 1024;
+            unsigned int* q = (unsigned int*)realloc(m->touched, cap * sizeof(unsigned int));
+
+            if (!q) {
+                return -1;
+            }
+
+            m->touched = q;
+            m->touchcap = cap;
+        }
+
+        m->touched[m->ntouched++] = (unsigned int)c;
+    }
+
+    return 0;
+}
+
+/* after a plane: every context it counted halved while its total is above the limit */
+static void lac_settle(lac_model* m) {
+    size_t q;
+
+    for (q = 0; q < m->ntouched; q++) {
+        unsigned long long* row = m->counts + (size_t)m->touched[q] * m->k;
+
+        for (;;) {
+            unsigned long long tot = 0;
+            unsigned int s;
+
+            for (s = 0; s < m->k; s++) {
+                tot += row[s];
+            }
+
+            if (tot <= LAC_LIMIT) {
+                break;
+            }
+
+            for (s = 0; s < m->k; s++) {
+                row[s] = (row[s] + 1) >> 1;
+            }
+        }
+    }
+
+    m->ntouched = 0;
+}
+
+static int lac_cmp_u64(const void* a, const void* b) {
+    unsigned long long x = *(const unsigned long long*)a, y = *(const unsigned long long*)b;
+    return x < y ? -1 : x > y;
+}
+
+/**
+ * @brief labelac: compress n bytes of es-byte little-endian elements (es 1, 2, 4 or 8, at
+ * most 65536 distinct values); nx the fastest-varying dimension, ny the next (a shape that
+ * does not divide the element count is coded as one row). *out is malloc'ed.
+ * @return 0, -1 bad input, -2 more than 65536 values, -3 no memory
+ */
+int zmat_labelac_encode(const unsigned char* p, size_t n, int es, size_t nx, size_t ny, unsigned char** out, size_t* outlen) {
+    size_t count, i, j, t, nv = 0, N;
+    unsigned long long* values = NULL;
+    unsigned int* sym = NULL, *fq = NULL, *st = NULL, *cx = NULL;
+    unsigned long long* state = NULL;
+    unsigned short* words = NULL;
+    size_t nwords = 0;
+    lac_buf b = {NULL, 0, 0};
+    lac_geom g = {0, 0, 0, 0, NULL, NULL};
+    lac_model m;
+    int err = 0, model = 0;
+    unsigned int K;
+
+    *out = NULL;
+    *outlen = 0;
+
+    if ((es != 1 && es != 2 && es != 4 && es != 8) || n % (size_t)es) {
+        return -1;
+    }
+
+    count = n / (size_t)es;
+    nx = nx ? nx : 1;
+    ny = ny ? ny : 1;
+
+    if (count && count % (nx * ny)) {
+        nx = count;
+        ny = 1;
+    }
+
+    sym = (unsigned int*)malloc((count ? count : 1) * sizeof(unsigned int));
+
+    if (!sym) {
+        return -3;
+    }
+
+    /* the distinct values, ascending: the symbols */
+    if (es <= 2) {
+        size_t tn = es == 1 ? 256 : 65536;
+        unsigned int* index = (unsigned int*)malloc(tn * sizeof(unsigned int));
+        values = (unsigned long long*)malloc(tn * sizeof(unsigned long long));
+
+        if (!index || !values) {
+            free(index);
+            err = -3;
+            goto done;
+        }
+
+        for (i = 0; i < tn; i++) {
+            index[i] = 0xFFFFFFFFu;
+        }
+
+        for (i = 0; i < count; i++) {
+            index[lac_value(p + i * es, es)] = 0;
+        }
+
+        for (i = 0; i < tn; i++) {
+            if (index[i] == 0) {
+                index[i] = (unsigned int)nv;
+                values[nv++] = i;
+            }
+        }
+
+        for (i = 0; i < count; i++) {
+            sym[i] = index[lac_value(p + i * es, es)];
+        }
+
+        free(index);
+    } else {
+        values = (unsigned long long*)malloc((count ? count : 1) * sizeof(unsigned long long));
+
+        if (!values) {
+            err = -3;
+            goto done;
+        }
+
+        for (i = 0; i < count; i++) {
+            values[i] = lac_value(p + i * es, es);
+        }
+
+        qsort(values, count, sizeof(unsigned long long), lac_cmp_u64);
+
+        for (i = 0; i < count; i++) {
+            if (nv == 0 || values[i] != values[nv - 1]) {
+                values[nv++] = values[i];
+            }
+        }
+
+        if (nv > LAC_MAXSYM) {
+            err = -2;
+            goto done;
+        }
+
+        for (i = 0; i < count; i++) {
+            unsigned long long v = lac_value(p + i * es, es);
+            size_t lo = 0, hi = nv;
+
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+
+                if (values[mid] < v) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+
+            sym[i] = (unsigned int)lo;
+        }
+    }
+
+    K = (unsigned int)nv;
+    {
+        unsigned char one = 1;
+
+        if (lac_put(&b, &one, 1) || lac_varint(&b, (unsigned long long)es) || lac_varint(&b, nx) || lac_varint(&b, ny) ||
+                lac_varint(&b, count) || lac_varint(&b, nv)) {
+            err = -3;
+            goto done;
+        }
+
+        for (i = 0; i < nv; i++) {
+            unsigned char v[8];
+            int k;
+
+            for (k = 0; k < es; k++) {
+                v[k] = (unsigned char)(values[i] >> (8 * k));
+            }
+
+            if (lac_put(&b, v, (size_t)es)) {
+                err = -3;
+                goto done;
+            }
+        }
+    }
+
+    if (K <= 1 || count == 0) {
+        goto done;
+    }
+
+    /* every position's frequency and start, plane by plane */
+    fq = (unsigned int*)malloc(count * sizeof(unsigned int));
+    st = (unsigned int*)malloc(count * sizeof(unsigned int));
+    cx = (unsigned int*)malloc(count * sizeof(unsigned int));
+
+    if (!fq || !st || !cx || lac_geom_init(&g, nx, ny, count) || lac_model_init(&m, K)) {
+        err = -3;
+        goto done;
+    }
+
+    model = 1;
+
+    for (t = 0; t < g.nplane; t++) {
+        for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+            size_t e = g.order[j];
+            unsigned int l, u, f, s = sym[e];
+            long long c;
+            lac_context(&g, sym, e, &l, &u, &f);
+            c = lac_ctx(&m, l, u, f);
+
+            if (c < 0) {
+                err = -3;
+                goto done;
+            }
+
+            lac_table(&m, (size_t)c, t);
+            fq[j] = m.freq[(size_t)c * K + s];
+            st[j] = m.start[(size_t)c * K + s];
+            cx[j] = (unsigned int)c;
+        }
+
+        for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+            if (lac_add(&m, cx[j], sym[g.order[j]], t)) {
+                err = -3;
+                goto done;
+            }
+        }
+
+        lac_settle(&m);
+    }
+
+    /* interleaved rANS, from the last position to the first */
+    N = count >> 13;
+    N = N < 1 ? 1 : (N > LAC_LANES ? LAC_LANES : N);
+    state = (unsigned long long*)malloc(N * sizeof(unsigned long long));
+    words = (unsigned short*)malloc(count * sizeof(unsigned short));
+
+    if (!state || !words) {
+        err = -3;
+        goto done;
+    }
+
+    for (i = 0; i < N; i++) {
+        state[i] = LAC_LOW;
+    }
+
+    for (j = count; j-- > 0;) {
+        unsigned long long* x = state + j % N;
+        unsigned long long f = fq[j];
+
+        if (*x >= (f << 16)) {
+            words[nwords++] = (unsigned short)(*x & 0xFFFF);
+            *x >>= 16;
+        }
+
+        *x = (*x / f) * LAC_M + *x % f + st[j];
+    }
+
+    if (lac_varint(&b, N)) {
+        err = -3;
+        goto done;
+    }
+
+    for (i = 0; i < N; i++) {
+        unsigned char v[4];
+        v[0] = (unsigned char)state[i];
+        v[1] = (unsigned char)(state[i] >> 8);
+        v[2] = (unsigned char)(state[i] >> 16);
+        v[3] = (unsigned char)(state[i] >> 24);
+
+        if (lac_put(&b, v, 4)) {
+            err = -3;
+            goto done;
+        }
+    }
+
+    for (i = nwords; i-- > 0;) {
+        unsigned char v[2];
+        v[0] = (unsigned char)words[i];
+        v[1] = (unsigned char)(words[i] >> 8);
+
+        if (lac_put(&b, v, 2)) {
+            err = -3;
+            goto done;
+        }
+    }
+
+done:
+
+    if (model) {
+        lac_model_free(&m);
+    }
+
+    lac_geom_free(&g);
+    free(values);
+    free(sym);
+    free(fq);
+    free(st);
+    free(cx);
+    free(state);
+    free(words);
+
+    if (err) {
+        free(b.p);
+        return err;
+    }
+
+    *out = b.p;
+    *outlen = b.n;
+    return 0;
+}
+
+/**
+ * @brief labelac: decompress a stream into its elements' bytes (*out malloc'ed)
+ * @return 0, -1 a malformed stream, -3 no memory
+ */
+int zmat_labelac_decode(const unsigned char* p, size_t n, unsigned char** out, size_t* outlen) {
+    size_t at = 1, i, j, t, N = 0;
+    unsigned long long es, nx, ny, count, K, v;
+    unsigned long long* values = NULL, *state = NULL;
+    unsigned int* sym = NULL, *cx = NULL;
+    unsigned char* o = NULL;
+    lac_geom g = {0, 0, 0, 0, NULL, NULL};
+    lac_model m;
+    int err = 0, model = 0;
+
+    *out = NULL;
+    *outlen = 0;
+
+    if (n < 1 || p[0] != 1 || lac_getvarint(p, n, &at, &es) || lac_getvarint(p, n, &at, &nx) || lac_getvarint(p, n, &at, &ny) ||
+            lac_getvarint(p, n, &at, &count) || lac_getvarint(p, n, &at, &K)) {
+        return -1;
+    }
+
+    if ((es != 1 && es != 2 && es != 4 && es != 8) || nx == 0 || ny == 0 || nx > (1ULL << 40) || ny > (1ULL << 40) ||
+            (count && count % (nx * ny)) || K > LAC_MAXSYM || (count && K == 0) || count > (1ULL << 56) / es ||
+            n - at < K * es) {
+        return -1;
+    }
+
+    values = (unsigned long long*)malloc((K ? (size_t)K : 1) * sizeof(unsigned long long));
+    o = (unsigned char*)malloc(count ? (size_t)(count * es) : 1);
+    sym = (unsigned int*)calloc(count ? (size_t)count : 1, sizeof(unsigned int));
+
+    if (!values || !o || !sym) {
+        err = -3;
+        goto done;
+    }
+
+    for (i = 0; i < (size_t)K; i++) {
+        values[i] = lac_value(p + at, (int)es);
+        at += (size_t)es;
+    }
+
+    if (K > 1 && count) {
+        if (lac_getvarint(p, n, &at, &v) || v == 0 || v > count || (n - at) / 4 < v) {
+            err = -1;
+            goto done;
+        }
+
+        N = (size_t)v;
+        state = (unsigned long long*)malloc(N * sizeof(unsigned long long));
+        cx = (unsigned int*)malloc((size_t)count * sizeof(unsigned int));
+
+        if (!state || !cx || lac_geom_init(&g, (size_t)nx, (size_t)ny, (size_t)count) || lac_model_init(&m, (unsigned int)K)) {
+            err = -3;
+            goto done;
+        }
+
+        model = 1;
+
+        for (i = 0; i < N; i++) {
+            state[i] = lac_value(p + at, 4);
+            at += 4;
+        }
+
+        for (t = 0; t < g.nplane; t++) {
+            for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+                size_t e = g.order[j];
+                unsigned int l, u, f, s = 0, slot;
+                const unsigned int *fr, *sr;
+                unsigned long long* x;
+                long long c;
+                lac_context(&g, sym, e, &l, &u, &f);
+                c = lac_ctx(&m, l, u, f);
+
+                if (c < 0) {
+                    err = -3;
+                    goto done;
+                }
+
+                lac_table(&m, (size_t)c, t);
+                fr = m.freq + (size_t)c * K;
+                sr = m.start + (size_t)c * K;
+                x = state + j % N;
+                slot = (unsigned int)(*x & 0xFFFF);
+
+                while (s + 1 < K && sr[s + 1] <= slot) {
+                    s++;
+                }
+
+                *x = fr[s] * (*x >> 16) + slot - sr[s];
+
+                if (*x < LAC_LOW) {
+                    if (at + 2 > n) {
+                        err = -1;
+                        goto done;
+                    }
+
+                    *x = (*x << 16) | p[at] | ((unsigned long long)p[at + 1] << 8);
+                    at += 2;
+                }
+
+                sym[e] = s;
+                cx[j] = (unsigned int)c;
+            }
+
+            for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+                if (lac_add(&m, cx[j], sym[g.order[j]], t)) {
+                    err = -3;
+                    goto done;
+                }
+            }
+
+            lac_settle(&m);
+        }
+    }
+
+    for (i = 0; i < (size_t)count; i++) {
+        unsigned long long x = K ? values[sym[i]] : 0;
+        int k;
+
+        for (k = 0; k < (int)es; k++) {
+            o[i * es + k] = (unsigned char)(x >> (8 * k));
+        }
+    }
+
+done:
+
+    if (model) {
+        lac_model_free(&m);
+    }
+
+    lac_geom_free(&g);
+    free(values);
+    free(state);
+    free(sym);
+    free(cx);
+
+    if (err) {
+        free(o);
+        return err;
+    }
+
+    *out = o;
+    *outlen = (size_t)(count * es);
+    return 0;
+}

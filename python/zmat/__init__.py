@@ -26,6 +26,7 @@ from _zmat import decode
 from _zmat import decompress as _decompress
 from _zmat import encode
 from _zmat import zmat as _zmat_c
+from _zmat import _labelac
 
 __all__ = ["compress", "decompress", "encode", "decode", "zmat"]
 
@@ -50,7 +51,7 @@ def _byte_unshuffle(data_bytes, typesize):
     arr = np.frombuffer(data_bytes, dtype=np.uint8).reshape(typesize, nelems)
     return arr.flatten(order='F').tobytes()
 
-def compress(data, method="zlib", level=1, info=False, shuffle=0):
+def compress(data, method="zlib", level=1, info=False, shuffle=0, typesize=None, dims=None):
     """Compress *data* using the requested algorithm.
 
     Parameters
@@ -65,7 +66,10 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0):
         Compression algorithm.  One of ``'zlib'`` (default), ``'gzip'``,
         ``'lzma'``, ``'lzip'``, ``'lz4'``, ``'lz4hc'``, ``'zstd'``,
         ``'base64'``, ``'blosc2blosclz'``, ``'blosc2lz4'``,
-        ``'blosc2lz4hc'``, ``'blosc2zlib'``, ``'blosc2zstd'``.
+        ``'blosc2lz4hc'``, ``'blosc2zlib'``, ``'blosc2zstd'``, or ``'labelac'``
+        (label arrays: segmentations, masks; experimental; lossless, typically half the
+        size of xz): each element predicted from its neighbours along the array's three
+        fastest-varying dimensions (a numpy array's last axes, in C order).
     level : int, optional
         Compression level: ``1`` = library default, higher values give
         better compression at the cost of speed.
@@ -93,6 +97,10 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0):
         is ignored.  Has no effect when *data* is not a
         :class:`numpy.ndarray`.
 
+    typesize, dims : int, sequence of int, optional
+        For ``'labelac'`` with raw bytes: the element size (1, 2, 4 or 8) and the two
+        fastest dimensions ``(nx, ny)``. A numpy array gives both itself.
+
     Returns
     -------
     bytes
@@ -115,6 +123,9 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0):
         restored = zmat.decompress(compressed, info=info)
         assert np.array_equal(restored, arr)
     """
+    if method == "labelac":
+        return _compress_labelac(data, info, typesize, dims)
+
     _use_shuffle = (shuffle > 0 and "blosc2" not in method and method != "base64")
 
     if info:
@@ -146,6 +157,32 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0):
         return _compress(data, method=method, level=level), None
 
     return _compress(data, method=method, level=level)
+
+
+def _compress_labelac(data, info, typesize, dims):
+    """labelac compression: a numpy array's element size and C-order shape, or the given ones"""
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None and isinstance(data, np.ndarray):
+        arr = np.ascontiguousarray(data)
+        if arr.dtype == bool:
+            arr = arr.view(np.uint8)
+        if arr.dtype.kind not in "iu":
+            raise ValueError("labelac: a label array must hold integers")
+        nx = arr.shape[-1] if arr.ndim >= 1 else 1
+        ny = arr.shape[-2] if arr.ndim >= 2 else 1
+        out = _labelac(arr.astype(arr.dtype.newbyteorder("<")).tobytes(), arr.dtype.itemsize, nx, ny)
+        if info:
+            return out, {"type": str(data.dtype), "shape": tuple(data.shape), "byte": data.itemsize,
+                         "method": "labelac", "order": "C", "shuffle": 0, "typesize": data.itemsize}
+        return out
+    es = int(typesize or 1)
+    raw = bytes(data)
+    nx, ny = (list(dims) + [1])[:2] if dims else (len(raw) // es, 1)
+    out = _labelac(raw, es, int(nx), int(ny))
+    return (out, None) if info else out
 
 
 def decompress(data, method="zlib", info=None):

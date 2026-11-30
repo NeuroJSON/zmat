@@ -51,6 +51,7 @@ static const char* zipmethods[] = {
     "blosc2zlib",
     "blosc2zstd",
 #endif
+    "labelac",
     ""
 };
 
@@ -79,6 +80,7 @@ static const TZipMethod zipmethodid[] = {
     zmBlosc2Zlib,
     zmBlosc2Zstd,
 #endif
+    zmLabelac,
     zmUnknown
 };
 
@@ -538,7 +540,51 @@ static PyObject* pyzmat_decode(PyObject* self, PyObject* args, PyObject* kwargs)
 }
 
 /* Module method table */
+/**
+ * @brief labelac with a shape: zmat._labelac(data, es, nx, ny) -> bytes
+ *
+ * data: es-byte little-endian elements (es 1, 2, 4 or 8); nx the fastest-varying dimension,
+ * ny the next. zmat.compress(..., method='labelac') calls it with a numpy array's shape.
+ */
+static PyObject* pyzmat_labelac(PyObject* self, PyObject* args, PyObject* kwargs) {
+    Py_buffer input_buf;
+    int es = 1;
+    unsigned long long nx = 0, ny = 1;
+    static char* kwlist[] = {"data", "es", "nx", "ny", NULL};
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iKK", kwlist, &input_buf, &es, &nx, &ny)) {
+        return NULL;
+    }
+
+    unsigned char* outputbuf = NULL;
+    size_t outputsize = 0;
+    int ret;
+
+    Py_BEGIN_ALLOW_THREADS
+    ret = zmat_labelac_encode((const unsigned char*)input_buf.buf, (size_t)input_buf.len, es,
+                              (size_t)(nx ? nx : (unsigned long long)input_buf.len / (es > 0 ? (unsigned)es : 1u)), (size_t)ny,
+                              &outputbuf, &outputsize);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&input_buf);
+
+    if (ret) {
+        free(outputbuf);
+        PyErr_Format(PyExc_ValueError, "labelac: %s", ret == -1 ? "elements must be 1, 2, 4 or 8 bytes and fill the data" :
+                     ret == -2 ? "more than 65536 distinct values (not a label array)" : "out of memory");
+        return NULL;
+    }
+
+    PyObject* result = PyBytes_FromStringAndSize((const char*)outputbuf, outputsize);
+    free(outputbuf);
+    return result;
+}
+
 static PyMethodDef ZmatMethods[] = {
+    {"_labelac",   (PyCFunction)pyzmat_labelac,    METH_VARARGS | METH_KEYWORDS,
+     "_labelac(data, es=1, nx=0, ny=1)\n\n"
+     "labelac compression of es-byte elements with the shape's two fastest dimensions\n"
+     "(zmat.compress(..., method='labelac') passes a numpy array's)."},
+
     {"zmat",       (PyCFunction)pyzmat_zmat,       METH_VARARGS | METH_KEYWORDS,
      "zmat(data, iscompress=1, method='zlib', nthread=1, shuffle=1, typesize=4)\n\n"
      "Low-level compression/decompression interface.\n\n"

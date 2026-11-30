@@ -719,5 +719,34 @@ class TestZmatBenchmark(unittest.TestCase):
             )
 
 
+
+class TestZmatLabelac(unittest.TestCase):
+    """labelac: label arrays (the bytes jdai, pyjdata and jsonlab write for the same arrays)"""
+
+    MASK = [[1 if v > 18 else 0 for v in row] for row in [[35, 1, 6, 26, 19, 24], [3, 32, 7, 21, 23, 25], [31, 9, 2, 22, 27, 20],
+                                                           [8, 28, 33, 17, 10, 15], [30, 5, 34, 12, 14, 16], [4, 36, 29, 13, 18, 11]]]
+
+    def test_known_stream(self):
+        import numpy as np
+
+        # magic(6) > 18 in MATLAB's memory order: its transpose in numpy's C order
+        a = np.array(self.MASK, np.uint8).T
+        self.assertEqual(list(zmat.compress(a, method="labelac")), [1, 1, 6, 6, 36, 2, 0, 1, 1, 200, 255, 211, 93, 57, 173, 181, 220])
+
+    def test_round_trips(self):
+        import numpy as np
+
+        z, y, x = np.mgrid[0:24, 0:32, 0:40]
+        seg = ((x - 20) ** 2 + (y - 16) ** 2 + (z - 12) ** 2 < 100).astype(np.uint8) + (x > 30).astype(np.uint8) * 2
+        for a in (seg, seg > 0, seg.astype(np.int32) * 100000 - 7, seg.astype(np.uint64) << 40, np.zeros((3, 4), np.uint8)):
+            c, info = zmat.compress(a, method="labelac", info=True)
+            b = zmat.decompress(c, info=info)
+            self.assertTrue(np.array_equal(b, a) and b.dtype == a.dtype)
+        raw = seg.astype(np.uint16).tobytes()
+        self.assertEqual(zmat.compress(raw, method="labelac", typesize=2, dims=(40, 32)), zmat.compress(seg.astype(np.uint16), method="labelac"))
+        with self.assertRaises(ValueError):
+            zmat.compress(np.zeros(10), method="labelac")
+
+
 if __name__ == "__main__":
     unittest.main()

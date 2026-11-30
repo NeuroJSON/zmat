@@ -91,6 +91,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
         "blosc2zlib",
         "blosc2zstd",
 #endif
+        "labelac",
         ""
     };
 
@@ -119,6 +120,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
         zmBlosc2Zlib,
         zmBlosc2Zstd,
 #endif
+        zmLabelac,
         zmUnknown
     };
 
@@ -251,8 +253,39 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                 }
             }
 
-            // if input buffer is not empty, run main function zmat_run_indexed
-            if (inputsize > 0) {
+            // labelac compression takes the array's shape: [nx ny] (the fastest-varying dimension
+            // and the next) from the 8th input, else the input's own (its first two dimensions, in
+            // memory order; a vector as one row)
+            if (inputsize > 0 && zipid == zmLabelac && flags.param.clevel) {
+                const mwSize nd = mxGetNumberOfDimensions(prhs[0]);
+                const mwSize* idims = mxGetDimensions(prhs[0]);
+                const bool hasdims = nrhs >= 8 && mxIsNumeric(prhs[7]) && mxGetNumberOfElements(prhs[7]) >= 1;
+                size_t es = mxIsChar(prhs[0]) ? 1 : mxGetElementSize(prhs[0]);
+                size_t nx = mxGetNumberOfElements(prhs[0]), ny = 1;
+
+                if (mxIsChar(prhs[0])) {
+                    inputsize = mxGetNumberOfElements(prhs[0]);
+                }
+
+                if (mxIsUint8(prhs[0]) && (flags.param.typesize == 2 || flags.param.typesize == 4 || flags.param.typesize == 8) &&
+                        inputsize % (size_t)flags.param.typesize == 0) {
+                    es = flags.param.typesize;     // the bytes of wider elements: one row unless dims say
+                    nx = inputsize / es;
+                } else if (nd > 2 || (idims[0] > 1 && idims[1] > 1)) {
+                    nx = idims[0];                 // the array's own first two dimensions
+                    ny = idims[1];
+                }
+
+                if (hasdims) {
+                    double* sh = mxGetPr(prhs[7]);
+                    nx = (size_t)sh[0];
+                    ny = mxGetNumberOfElements(prhs[7]) >= 2 ? (size_t)sh[1] : 1;
+                }
+
+                ret = zmat_labelac_encode(inputstr, inputsize, (int)es, nx, ny, &outputbuf, &outputsize);
+                errcode = ret ? -4 : 0;
+            } else if (inputsize > 0) {
+                // if input buffer is not empty, run main function zmat_run_indexed
                 errcode = zmat_run_indexed(inputsize, inputstr, &outputsize, &outputbuf, zipid, &ret,
                                            flags.iscompress, &zoffsets, &noffsets);
             }
