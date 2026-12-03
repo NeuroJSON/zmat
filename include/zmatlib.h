@@ -18,6 +18,7 @@
 **     - zstd : ZStandard compression algorithm
 **     - blosc2{blosclz,lz4,lz4hc,zlib,zstd}: blosc2 multi-threading meta-compressor/decompressors
 **     - labelac: label arrays (segmentations, masks) with 3-D neighbour contexts and rANS (experimental)
+**     - slabelac: labelac for sparse labels, single-label 4x4x4 blocks coded whole (experimental)
 **     - base64        : base64 encoding and decoding
 **
 **  ZMat is part of the NeuroJSON project (https://neurojson.org)
@@ -85,10 +86,11 @@ extern "C"
  * 12: blosc2zstd
  * 13: xz
  * 14: labelac (label arrays: segmentations, masks; experimental)
+ * 15: slabelac (labelac for sparse labels: faster to decode; experimental)
  * -1: unknown
  */
 
-typedef enum TZipMethod {zmZlib, zmGzip, zmBase64, zmLzip, zmLzma, zmLz4, zmLz4hc, zmZstd, zmBlosc2Blosclz, zmBlosc2Lz4, zmBlosc2Lz4hc, zmBlosc2Zlib, zmBlosc2Zstd, zmXz, zmLabelac, zmUnknown = -1} TZipMethod;
+typedef enum TZipMethod {zmZlib, zmGzip, zmBase64, zmLzip, zmLzma, zmLz4, zmLz4hc, zmZstd, zmBlosc2Blosclz, zmBlosc2Lz4, zmBlosc2Lz4hc, zmBlosc2Zlib, zmBlosc2Zstd, zmXz, zmLabelac, zmSlabelac, zmUnknown = -1} TZipMethod;
 
 /**
  * @brief advanced ZMat parameters needed for blosc2 metacompressor
@@ -139,6 +141,21 @@ int zmat_labelac_encode(const unsigned char* inputstr, size_t n, int es, size_t 
  * @return 0, -1 a malformed stream, -3 no memory
  */
 int zmat_labelac_decode(const unsigned char* inputstr, size_t n, unsigned char** outputbuf, size_t* outputsize);
+
+/**
+ * @brief slabelac (experimental): labelac for sparse labels; the same arguments and returns as
+ * zmat_labelac_encode. The array's 4x4x4 blocks of one label are coded first, as a coarse label
+ * array, then only the elements of the other blocks: about 1.5 times as fast to decode where most
+ * blocks hold one label, and about as small. Its streams are labelac's version 2, which
+ * zmat_labelac_decode also reads.
+ */
+int zmat_slabelac_encode(const unsigned char* inputstr, size_t n, int es, size_t nx, size_t ny, unsigned char** outputbuf, size_t* outputsize);
+
+/**
+ * @brief slabelac: decompress a version-2 stream into its elements' bytes (malloc'ed)
+ * @return 0, -1 a malformed stream, -3 no memory
+ */
+int zmat_slabelac_decode(const unsigned char* inputstr, size_t n, unsigned char** outputbuf, size_t* outputsize);
 
 int zmat_run(const size_t inputsize, unsigned char* inputstr, size_t* outputsize, unsigned char** outputbuf, const int zipid, int* ret, const int iscompress);
 

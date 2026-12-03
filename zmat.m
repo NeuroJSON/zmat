@@ -50,6 +50,9 @@ function varargout = zmat(varargin)
 %                     the size of xz on segmentations; the format of jdai and JData's
 %                     _ArrayZipType_ "labelac". The input's own class and size give the element
 %                     size and shape (memory order: the first dimension fastest); see 'dims'
+%             'slabelac': labelac for sparse labels (experimental): the 4x4x4 blocks of one label
+%                     coded whole, then only the other blocks' elements; about as small, and
+%                     about 1.5 times as fast to decode; JData's _ArrayZipType_ "slabelac"
 %     options: a series of ('name', value) pairs, supported options include
 %             'nthread': followed by an integer specifying number of threads, default 8.
 %                     It drives lzip, lzma, xz, zstd and the blosc2 meta-compressors,
@@ -69,8 +72,8 @@ function varargout = zmat(varargin)
 %                     blocks concurrently. A mismatched index is ignored rather than
 %                     trusted, falling back to a serial inflate.
 %             'typesize': followed by an integer specifying the number of bytes per data element (used for shuffle;
-%                     for labelac, the element size of uint8 input holding wider elements' bytes)
-%             'dims': for labelac, [nx ny]: the fastest-varying dimension of the input's elements
+%                     for labelac and slabelac, the element size of uint8 input holding wider elements' bytes)
+%             'dims': for labelac and slabelac, [nx ny]: the fastest-varying dimension of the input's elements
 %                     and the next (default: the input's first two dimensions, or one row for a vector)
 %             'shuffle': 0 to disable (default for non-blosc2), 1 to enable byte-shuffle.
 %                     For blosc2 methods the shuffle is applied inside the C layer.
@@ -269,7 +272,7 @@ end
 %% wrapper-level byte shuffle: applies to non-blosc2 codecs when info is requested
 do_wrapper_shuffle = (nargout > 1 && shuffle > 0 && iscompress ~= 0 && ...
                       isempty(strfind(zipmethod, 'blosc2')) && ...
-                      ~strcmp(zipmethod, 'base64') && ~strcmp(zipmethod, 'labelac') && ...
+                      ~strcmp(zipmethod, 'base64') && ~strcmp(zipmethod, 'labelac') && ~strcmp(zipmethod, 'slabelac') && ...
                       isempty(specialtype) && typesize > 1);
 
 if (do_wrapper_shuffle)
@@ -291,8 +294,8 @@ if (do_wrapper_shuffle)
     varargout{2}.byte     = typesize;
     varargout{2}.shuffle  = shuffle;
     varargout{2}.typesize = typesize;
-elseif (strcmp(zipmethod, 'labelac'))
-    % labelac: the shape ('dims', [nx ny]) as the 8th input
+elseif (strcmp(zipmethod, 'labelac') || strcmp(zipmethod, 'slabelac'))
+    % labelac, slabelac: the shape ('dims', [nx ny]) as the 8th input
     [varargout{1:max(1, nargout)}] = zipmat(input, iscompress, zipmethod, nthread, shuffle, typesize, offsets, getoption('dims', [], opt));
 else
     [varargout{1:max(1, nargout)}] = zipmat(input, iscompress, zipmethod, nthread, shuffle, typesize, offsets);

@@ -16,7 +16,7 @@ function run_zmat_test(tests)
 %         'd':  decompression
 %         'err':  error handling
 %         'special': special matrix types (sparse, diagonal, permutation, range)
-%         'labelac': the labelac codec for label arrays
+%         'labelac': the labelac and slabelac codecs for label arrays
 %
 % license:
 %     BSD or GPL version 3, see LICENSE_{BSD,GPLv3}.txt files for details
@@ -318,4 +318,19 @@ if (ismember('labelac', tests))
     else
         warning('Test labelac typesize and dims: failed');
     end
+
+    % slabelac (labelac's version 2): jdai's bytes for a 8x8x4 array with single-label blocks of
+    % 0 and of 1, a row of mixed blocks and one element of 2; labelac reads it too
+    [x, y, z] = ndgrid(0:7, 0:7, 0:3);
+    s = uint8(x >= 4 & y >= 2) + 2 * uint8(z == 3 & x == 0 & y == 0);
+    test_zmat('slabelac (blocks)', 'slabelac', s, [2 1 8 8 128 2 3 0 1 2 2 1 170 255 174 46 18 5 192 118 133 178]);
+    if (isequal(zmat(zmat(s, 1, 'slabelac'), 0, 'labelac'), s(:)'))
+        fprintf(1, 'Testing labelac reading slabelac: ok\n');
+    else
+        warning('Test labelac reading slabelac: failed');
+    end
+    test_zmat_roundtrip('slabelac 3-D uint8', seg, 0, 'slabelac');
+    test_zmat_roundtrip('slabelac int32 large values', int32(seg) * 100000 - 7, 0, 'slabelac');
+    test_zmat_roundtrip('slabelac uint64', uint64(seg) * 2^40, 0, 'slabelac');
+    test_zmat_roundtrip('slabelac row vector', uint8(mod(1:1000, 7) > 3), 0, 'slabelac');
 end

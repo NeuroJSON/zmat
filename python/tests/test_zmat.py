@@ -747,6 +747,28 @@ class TestZmatLabelac(unittest.TestCase):
         with self.assertRaises(ValueError):
             zmat.compress(np.zeros(10), method="labelac")
 
+    SLAC = [2, 1, 8, 8, 128, 2, 3, 0, 1, 2, 2, 1, 170, 255, 174, 46, 18, 5, 192, 118, 133, 178]
+
+    def test_slabelac(self):
+        import numpy as np
+
+        # the stream jdai writes for this 4 x 8 x 8 array (C order): single-label blocks of 0 and
+        # of 1, a row of mixed blocks, one element of 2
+        z, y, x = np.mgrid[0:4, 0:8, 0:8]
+        a = ((x >= 4) & (y >= 2)).astype(np.uint8) + 2 * ((z == 3) & (x == 0) & (y == 0)).astype(np.uint8)
+        self.assertEqual(list(zmat.compress(a, method="slabelac")), self.SLAC)
+        self.assertEqual(zmat.decompress(bytes(self.SLAC), method="slabelac"), a.tobytes())
+        self.assertEqual(zmat.decompress(bytes(self.SLAC), method="labelac"), a.tobytes())   # (labelac reads version 2)
+        z, y, x = np.mgrid[0:23, 0:30, 0:37]
+        seg = ((x - 20) ** 2 + (y - 16) ** 2 + (z - 12) ** 2 < 100).astype(np.uint8) + (x > 30).astype(np.uint8) * 2
+        for b in (seg, seg.astype(np.int32) * 100000 - 7, seg.astype(np.uint64) << 40):
+            c, info = zmat.compress(b, method="slabelac", info=True)
+            self.assertEqual(info["method"], "slabelac")
+            r = zmat.decompress(c, info=info)
+            self.assertTrue(np.array_equal(r, b) and r.dtype == b.dtype)
+        with self.assertRaises(ValueError):
+            zmat.compress(np.zeros(10), method="slabelac")
+
 
 if __name__ == "__main__":
     unittest.main()

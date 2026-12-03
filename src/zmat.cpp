@@ -92,6 +92,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
         "blosc2zstd",
 #endif
         "labelac",
+        "slabelac",
         ""
     };
 
@@ -121,6 +122,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
         zmBlosc2Zstd,
 #endif
         zmLabelac,
+        zmSlabelac,
         zmUnknown
     };
 
@@ -253,10 +255,10 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                 }
             }
 
-            // labelac compression takes the array's shape: [nx ny] (the fastest-varying dimension
+            // labelac and slabelac compression take the array's shape: [nx ny] (the fastest-varying dimension
             // and the next) from the 8th input, else the input's own (its first two dimensions, in
             // memory order; a vector as one row)
-            if (inputsize > 0 && zipid == zmLabelac && flags.param.clevel) {
+            if (inputsize > 0 && (zipid == zmLabelac || zipid == zmSlabelac) && flags.param.clevel) {
                 const mwSize nd = mxGetNumberOfDimensions(prhs[0]);
                 const mwSize* idims = mxGetDimensions(prhs[0]);
                 const bool hasdims = nrhs >= 8 && mxIsNumeric(prhs[7]) && mxGetNumberOfElements(prhs[7]) >= 1;
@@ -282,7 +284,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                     ny = mxGetNumberOfElements(prhs[7]) >= 2 ? (size_t)sh[1] : 1;
                 }
 
-                ret = zmat_labelac_encode(inputstr, inputsize, (int)es, nx, ny, &outputbuf, &outputsize);
+                ret = (zipid == zmSlabelac ? zmat_slabelac_encode : zmat_labelac_encode)(inputstr, inputsize, (int)es, nx, ny, &outputbuf, &outputsize);
                 errcode = ret ? -4 : 0;
             } else if (inputsize > 0) {
                 // if input buffer is not empty, run main function zmat_run_indexed

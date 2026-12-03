@@ -66,10 +66,12 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0, typesize=None,
         Compression algorithm.  One of ``'zlib'`` (default), ``'gzip'``,
         ``'lzma'``, ``'lzip'``, ``'lz4'``, ``'lz4hc'``, ``'zstd'``,
         ``'base64'``, ``'blosc2blosclz'``, ``'blosc2lz4'``,
-        ``'blosc2lz4hc'``, ``'blosc2zlib'``, ``'blosc2zstd'``, or ``'labelac'``
+        ``'blosc2lz4hc'``, ``'blosc2zlib'``, ``'blosc2zstd'``, ``'labelac'``
         (label arrays: segmentations, masks; experimental; lossless, typically half the
         size of xz): each element predicted from its neighbours along the array's three
-        fastest-varying dimensions (a numpy array's last axes, in C order).
+        fastest-varying dimensions (a numpy array's last axes, in C order), or
+        ``'slabelac'`` (labelac for sparse labels: 4x4x4 blocks of one label coded whole,
+        about 1.5 times as fast to decode).
     level : int, optional
         Compression level: ``1`` = library default, higher values give
         better compression at the cost of speed.
@@ -98,7 +100,7 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0, typesize=None,
         :class:`numpy.ndarray`.
 
     typesize, dims : int, sequence of int, optional
-        For ``'labelac'`` with raw bytes: the element size (1, 2, 4 or 8) and the two
+        For ``'labelac'`` and ``'slabelac'`` with raw bytes: the element size (1, 2, 4 or 8) and the two
         fastest dimensions ``(nx, ny)``. A numpy array gives both itself.
 
     Returns
@@ -123,8 +125,8 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0, typesize=None,
         restored = zmat.decompress(compressed, info=info)
         assert np.array_equal(restored, arr)
     """
-    if method == "labelac":
-        return _compress_labelac(data, info, typesize, dims)
+    if method in ("labelac", "slabelac"):
+        return _compress_labelac(data, info, typesize, dims, method)
 
     _use_shuffle = (shuffle > 0 and "blosc2" not in method and method != "base64")
 
@@ -159,8 +161,9 @@ def compress(data, method="zlib", level=1, info=False, shuffle=0, typesize=None,
     return _compress(data, method=method, level=level)
 
 
-def _compress_labelac(data, info, typesize, dims):
-    """labelac compression: a numpy array's element size and C-order shape, or the given ones"""
+def _compress_labelac(data, info, typesize, dims, method="labelac"):
+    """labelac/slabelac compression: a numpy array's element size and C-order shape, or the given ones"""
+    sparse = method == "slabelac"
     try:
         import numpy as np
     except ImportError:
@@ -170,18 +173,18 @@ def _compress_labelac(data, info, typesize, dims):
         if arr.dtype == bool:
             arr = arr.view(np.uint8)
         if arr.dtype.kind not in "iu":
-            raise ValueError("labelac: a label array must hold integers")
+            raise ValueError(method + ": a label array must hold integers")
         nx = arr.shape[-1] if arr.ndim >= 1 else 1
         ny = arr.shape[-2] if arr.ndim >= 2 else 1
-        out = _labelac(arr.astype(arr.dtype.newbyteorder("<")).tobytes(), arr.dtype.itemsize, nx, ny)
+        out = _labelac(arr.astype(arr.dtype.newbyteorder("<")).tobytes(), arr.dtype.itemsize, nx, ny, sparse)
         if info:
             return out, {"type": str(data.dtype), "shape": tuple(data.shape), "byte": data.itemsize,
-                         "method": "labelac", "order": "C", "shuffle": 0, "typesize": data.itemsize}
+                         "method": method, "order": "C", "shuffle": 0, "typesize": data.itemsize}
         return out
     es = int(typesize or 1)
     raw = bytes(data)
     nx, ny = (list(dims) + [1])[:2] if dims else (len(raw) // es, 1)
-    out = _labelac(raw, es, int(nx), int(ny))
+    out = _labelac(raw, es, int(nx), int(ny), sparse)
     return (out, None) if info else out
 
 

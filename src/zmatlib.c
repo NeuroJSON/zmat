@@ -361,9 +361,9 @@ int zmat_run(const size_t inputsize, unsigned char* inputstr, size_t* outputsize
     unsigned int nthread = (flags.param.nthread <= 0) ? 1 : (unsigned int)flags.param.nthread;
     (void)nthread;
 
-    if (zipid == zmLabelac) {
+    if (zipid == zmLabelac || zipid == zmSlabelac) {
         /**
-          * labelac: the input as one row of typesize-byte elements (when typesize divides it)
+          * labelac, slabelac: the input as one row of typesize-byte elements (when typesize divides it)
           */
         int es = flags.param.typesize;
 
@@ -375,8 +375,13 @@ int zmat_run(const size_t inputsize, unsigned char* inputstr, size_t* outputsize
             es = 1;
         }
 
-        *ret = clevel ? zmat_labelac_encode(inputstr, inputsize, es, inputsize / (size_t)es, 1, outputbuf, outputsize)
-               : zmat_labelac_decode(inputstr, inputsize, outputbuf, outputsize);
+        if (zipid == zmSlabelac) {
+            *ret = clevel ? zmat_slabelac_encode(inputstr, inputsize, es, inputsize / (size_t)es, 1, outputbuf, outputsize)
+                   : zmat_slabelac_decode(inputstr, inputsize, outputbuf, outputsize);
+        } else {
+            *ret = clevel ? zmat_labelac_encode(inputstr, inputsize, es, inputsize / (size_t)es, 1, outputbuf, outputsize)
+                   : zmat_labelac_decode(inputstr, inputsize, outputbuf, outputsize);
+        }
         return *ret ? -4 : 0;
     }
 
@@ -3473,6 +3478,10 @@ int zmat_labelac_decode(const unsigned char* p, size_t n, unsigned char** out, s
     *out = NULL;
     *outlen = 0;
 
+    if (n >= 1 && p[0] == 2) {
+        return zmat_slabelac_decode(p, n, out, outlen);   /* (version 2: slabelac) */
+    }
+
     if (n < 1 || p[0] != 1 || lac_getvarint(p, n, &at, &es) || lac_getvarint(p, n, &at, &nx) || lac_getvarint(p, n, &at, &ny) ||
             lac_getvarint(p, n, &at, &count) || lac_getvarint(p, n, &at, &K)) {
         return -1;
@@ -3592,6 +3601,659 @@ done:
     free(state);
     free(sym);
     free(cx);
+
+    if (err) {
+        free(o);
+        return err;
+    }
+
+    *out = o;
+    *outlen = (size_t)(count * es);
+    return 0;
+}
+
+
+/***************************************************************************//**
+ * slabelac (experimental): labelac for sparse labels, the stream's version 2 (the
+ * same format and bytes as jdai's slabelac; src/labelac.cpp there documents it):
+ *
+ *   stream: 2, varint es, nx, ny, count, K, K values as in version 1, then (K > 1)
+ *           varint b (the blocks' edge is 2^b, b = 2), varint N, N uint32 states,
+ *           uint16 words: one rANS stream over the two passes below in turn
+ *   blocks: the array's 2^b-edge blocks (cut short at the far edges) as a coarse
+ *           nbx x nby x nbz array: a block's symbol is its elements' one symbol, or
+ *           K when they differ; coded as version 1 codes an array, with K+1 symbols
+ *   mixed:  then the elements of the blocks of symbol K, coded as version 1 codes
+ *           an array (planes x+y+z, (L, U, F) contexts, K symbols, the counts
+ *           updated after each plane) with the single-label blocks' elements left
+ *           out: neither coded nor counted
+ ******************************************************************************/
+
+#define SLAC_BITS 2
+
+/* the symbols of the elements, the values and the header (version v); 0 or an error */
+static int lac_symbols(const unsigned char* p, size_t n, int es, size_t* nx, size_t* ny, unsigned char v, unsigned int** psym,
+                       unsigned int* K, size_t* pcount, lac_buf* b) {
+    size_t count, i, nv = 0;
+    unsigned long long* values = NULL;
+    unsigned int* sym;
+
+    if ((es != 1 && es != 2 && es != 4 && es != 8) || n % (size_t)es) {
+        return -1;
+    }
+
+    count = n / (size_t)es;
+    *nx = *nx ? *nx : 1;
+    *ny = *ny ? *ny : 1;
+
+    if (count && count % (*nx * *ny)) {
+        *nx = count;
+        *ny = 1;
+    }
+
+    sym = (unsigned int*)malloc((count ? count : 1) * sizeof(unsigned int));
+
+    if (!sym) {
+        return -3;
+    }
+
+    if (es <= 2) {
+        size_t tn = es == 1 ? 256 : 65536;
+        unsigned int* index = (unsigned int*)malloc(tn * sizeof(unsigned int));
+        values = (unsigned long long*)malloc(tn * sizeof(unsigned long long));
+
+        if (!index || !values) {
+            free(index);
+            free(values);
+            free(sym);
+            return -3;
+        }
+
+        for (i = 0; i < tn; i++) {
+            index[i] = 0xFFFFFFFFu;
+        }
+
+        for (i = 0; i < count; i++) {
+            index[lac_value(p + i * es, es)] = 0;
+        }
+
+        for (i = 0; i < tn; i++) {
+            if (index[i] == 0) {
+                index[i] = (unsigned int)nv;
+                values[nv++] = i;
+            }
+        }
+
+        for (i = 0; i < count; i++) {
+            sym[i] = index[lac_value(p + i * es, es)];
+        }
+
+        free(index);
+    } else {
+        values = (unsigned long long*)malloc((count ? count : 1) * sizeof(unsigned long long));
+
+        if (!values) {
+            free(sym);
+            return -3;
+        }
+
+        for (i = 0; i < count; i++) {
+            values[i] = lac_value(p + i * es, es);
+        }
+
+        qsort(values, count, sizeof(unsigned long long), lac_cmp_u64);
+
+        for (i = 0; i < count; i++) {
+            if (nv == 0 || values[i] != values[nv - 1]) {
+                values[nv++] = values[i];
+            }
+        }
+
+        if (nv > LAC_MAXSYM) {
+            free(values);
+            free(sym);
+            return -2;
+        }
+
+        for (i = 0; i < count; i++) {
+            unsigned long long x = lac_value(p + i * es, es);
+            size_t lo = 0, hi = nv;
+
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+
+                if (values[mid] < x) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+
+            sym[i] = (unsigned int)lo;
+        }
+    }
+
+    if (lac_put(b, &v, 1) || lac_varint(b, (unsigned long long)es) || lac_varint(b, *nx) || lac_varint(b, *ny) ||
+            lac_varint(b, count) || lac_varint(b, nv)) {
+        free(values);
+        free(sym);
+        return -3;
+    }
+
+    for (i = 0; i < nv; i++) {
+        unsigned char c[8];
+        int k;
+
+        for (k = 0; k < es; k++) {
+            c[k] = (unsigned char)(values[i] >> (8 * k));
+        }
+
+        if (lac_put(b, c, (size_t)es)) {
+            free(values);
+            free(sym);
+            return -3;
+        }
+    }
+
+    free(values);
+    *psym = sym;
+    *K = (unsigned int)nv;
+    *pcount = count;
+    return 0;
+}
+
+/* version 1's pass over an nx x ny x (count / nx ny) array of K symbols: the frequencies and
+   starts of its positions, plane by plane, into fq and st from position *pos on (which it moves);
+   with keep, only the elements i with keep[i] are coded and counted */
+static int lac_pass_planes(const unsigned int* sym, size_t nx, size_t ny, size_t count, unsigned int K, const unsigned char* keep,
+                           unsigned int* fq, unsigned int* st, size_t* pos) {
+    lac_geom g = {0, 0, 0, 0, NULL, NULL};
+    lac_model m;
+    unsigned int* cx = (unsigned int*)malloc((count ? count : 1) * sizeof(unsigned int));
+    size_t* ex = (size_t*)malloc((count ? count : 1) * sizeof(size_t));
+    size_t t, j, base = *pos;
+    int err = 0;
+
+    if (!cx || !ex || lac_geom_init(&g, nx, ny, count)) {
+        free(cx);
+        free(ex);
+        lac_geom_free(&g);
+        return -3;
+    }
+
+    if (lac_model_init(&m, K)) {
+        lac_model_free(&m);
+        free(cx);
+        free(ex);
+        lac_geom_free(&g);
+        return -3;
+    }
+
+    for (t = 0; t < g.nplane && !err; t++) {
+        size_t p0 = *pos, q;
+
+        for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+            size_t e = g.order[j];
+            unsigned int l, u, f, s = sym[e];
+            long long c;
+
+            if (keep && !keep[e]) {
+                continue;
+            }
+
+            lac_context(&g, sym, e, &l, &u, &f);
+            c = lac_ctx(&m, l, u, f);
+
+            if (c < 0) {
+                err = -3;
+                break;
+            }
+
+            lac_table(&m, (size_t)c, t);
+            fq[*pos] = m.freq[(size_t)c * K + s];
+            st[*pos] = m.start[(size_t)c * K + s];
+            cx[*pos - base] = (unsigned int)c;
+            ex[*pos - base] = e;
+            (*pos)++;
+        }
+
+        for (q = p0; q < *pos && !err; q++) {
+            if (lac_add(&m, cx[q - base], sym[ex[q - base]], t)) {
+                err = -3;
+            }
+        }
+
+        lac_settle(&m);
+    }
+
+    lac_model_free(&m);
+    free(cx);
+    free(ex);
+    lac_geom_free(&g);
+    return err;
+}
+
+/* slabelac's interleaved rANS of count positions' frequencies and starts, appended: N, states, words */
+static int lac_rans(const unsigned int* fq, const unsigned int* st, size_t count, lac_buf* b) {
+    size_t N = count >> 11, i, j, nwords = 0;   /* (slabelac: a lane per 2048 positions, at most 256) */
+    unsigned long long* state;
+    unsigned short* words;
+    int err = 0;
+
+    N = N < 1 ? 1 : (N > LAC_LANES ? LAC_LANES : N);
+    state = (unsigned long long*)malloc(N * sizeof(unsigned long long));
+    words = (unsigned short*)malloc((count ? count : 1) * sizeof(unsigned short));
+
+    if (!state || !words) {
+        free(state);
+        free(words);
+        return -3;
+    }
+
+    for (i = 0; i < N; i++) {
+        state[i] = LAC_LOW;
+    }
+
+    for (j = count; j-- > 0;) {
+        unsigned long long* x = state + j % N;
+        unsigned long long f = fq[j];
+
+        if (*x >= (f << 16)) {
+            words[nwords++] = (unsigned short)(*x & 0xFFFF);
+            *x >>= 16;
+        }
+
+        *x = (*x / f) * LAC_M + *x % f + st[j];
+    }
+
+    if (lac_varint(b, N)) {
+        err = -3;
+    }
+
+    for (i = 0; i < N && !err; i++) {
+        unsigned char v[4];
+        v[0] = (unsigned char)state[i];
+        v[1] = (unsigned char)(state[i] >> 8);
+        v[2] = (unsigned char)(state[i] >> 16);
+        v[3] = (unsigned char)(state[i] >> 24);
+        err = lac_put(b, v, 4) ? -3 : 0;
+    }
+
+    for (i = nwords; i-- > 0 && !err;) {
+        unsigned char v[2];
+        v[0] = (unsigned char)words[i];
+        v[1] = (unsigned char)(words[i] >> 8);
+        err = lac_put(b, v, 2) ? -3 : 0;
+    }
+
+    free(state);
+    free(words);
+    return err;
+}
+
+/* slabelac's block grid: nb[0..2] blocks along x, y, z of an nx x ny x nz array */
+static void slac_grid(size_t nx, size_t ny, size_t nz, unsigned int bits, size_t nb[3]) {
+    nb[0] = ((nx - 1) >> bits) + 1;
+    nb[1] = ((ny - 1) >> bits) + 1;
+    nb[2] = ((nz - 1) >> bits) + 1;
+}
+
+/* each block's symbol: its elements' one symbol, or K when they differ */
+static void slac_blocks(const unsigned int* sym, size_t nx, size_t ny, size_t nz, unsigned int bits, const size_t nb[3], unsigned int K,
+                        unsigned int* block) {
+    size_t bx, by, bz, x, y, z, q = 0;
+
+    for (bz = 0; bz < nb[2]; bz++) {
+        for (by = 0; by < nb[1]; by++) {
+            for (bx = 0; bx < nb[0]; bx++, q++) {
+                size_t x1 = (bx + 1) << bits, y1 = (by + 1) << bits, z1 = (bz + 1) << bits;
+                unsigned int s = sym[((bz << bits) * ny + (by << bits)) * nx + (bx << bits)];
+                x1 = x1 < nx ? x1 : nx;
+                y1 = y1 < ny ? y1 : ny;
+                z1 = z1 < nz ? z1 : nz;
+
+                for (z = bz << bits; z < z1 && s != K; z++) {
+                    for (y = by << bits; y < y1 && s != K; y++) {
+                        for (x = bx << bits; x < x1; x++) {
+                            if (sym[(z * ny + y) * nx + x] != s) {
+                                s = K;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                block[q] = s;
+            }
+        }
+    }
+}
+
+/* keep[i]: whether element i is in a mixed block (block symbol K) */
+static void slac_keep(size_t nx, size_t ny, size_t nz, unsigned int bits, const size_t nb[3], const unsigned int* block, unsigned int K,
+                      unsigned char* keep) {
+    size_t x, y, z, i = 0;
+
+    for (z = 0; z < nz; z++) {
+        for (y = 0; y < ny; y++) {
+            const unsigned int* row = block + ((z >> bits) * nb[1] + (y >> bits)) * nb[0];
+
+            for (x = 0; x < nx; x++, i++) {
+                keep[i] = row[x >> bits] == K;
+            }
+        }
+    }
+}
+
+/**
+ * @brief slabelac: compress n bytes of es-byte little-endian elements, as zmat_labelac_encode
+ * takes them; *out is malloc'ed. @return 0, -1 bad input, -2 more than 65536 values, -3 no memory
+ */
+int zmat_slabelac_encode(const unsigned char* p, size_t n, int es, size_t nx, size_t ny, unsigned char** out, size_t* outlen) {
+    lac_buf b = {NULL, 0, 0};
+    unsigned int* sym = NULL, *block = NULL, *fq = NULL, *st = NULL, K = 0;
+    unsigned char* keep = NULL;
+    size_t count = 0, nz, nb[3], nblocks, pos = 0;
+    const unsigned int bits = SLAC_BITS;
+    int err;
+
+    *out = NULL;
+    *outlen = 0;
+    err = lac_symbols(p, n, es, &nx, &ny, 2, &sym, &K, &count, &b);
+
+    if (err) {
+        free(b.p);
+        return err;
+    }
+
+    if (K <= 1 || count == 0) {
+        goto done;
+    }
+
+    nz = count / (nx * ny);
+    slac_grid(nx, ny, nz, bits, nb);
+    nblocks = nb[0] * nb[1] * nb[2];
+    block = (unsigned int*)malloc(nblocks * sizeof(unsigned int));
+    fq = (unsigned int*)malloc((nblocks + count) * sizeof(unsigned int));
+    st = (unsigned int*)malloc((nblocks + count) * sizeof(unsigned int));
+    keep = (unsigned char*)malloc(count);
+
+    if (!block || !fq || !st || !keep) {
+        err = -3;
+        goto done;
+    }
+
+    /* every block's symbol: its elements' one symbol, or K */
+    slac_blocks(sym, nx, ny, nz, bits, nb, K, block);
+    err = lac_pass_planes(block, nb[0], nb[1], nblocks, K + 1, NULL, fq, st, &pos);
+
+    if (err) {
+        goto done;
+    }
+
+    /* then the elements of the mixed blocks, in version 1's order */
+    slac_keep(nx, ny, nz, bits, nb, block, K, keep);
+    err = lac_pass_planes(sym, nx, ny, count, K, keep, fq, st, &pos);
+
+    if (err || lac_varint(&b, bits)) {
+        err = err ? err : -3;
+        goto done;
+    }
+
+    err = lac_rans(fq, st, pos, &b);
+
+done:
+    free(sym);
+    free(block);
+    free(fq);
+    free(st);
+    free(keep);
+
+    if (err) {
+        free(b.p);
+        return err;
+    }
+
+    *out = b.p;
+    *outlen = b.n;
+    return 0;
+}
+
+/* the rANS lanes being read */
+typedef struct {
+    const unsigned char* p;
+    size_t n, at, N, j;
+    unsigned long long* state;
+} lac_reader;
+
+/* the next position's symbol with table fr, sr of K symbols; -1: the data ends early */
+static long long lac_read(lac_reader* r, const unsigned int* fr, const unsigned int* sr, unsigned int K) {
+    unsigned long long* x = r->state + r->j++ % r->N;
+    unsigned int slot = (unsigned int)(*x & 0xFFFF), s = 0;
+
+    while (s + 1 < K && sr[s + 1] <= slot) {
+        s++;
+    }
+
+    *x = fr[s] * (*x >> 16) + slot - sr[s];
+
+    if (*x < LAC_LOW) {
+        if (r->at + 2 > r->n) {
+            return -1;
+        }
+
+        *x = (*x << 16) | r->p[r->at] | ((unsigned long long)r->p[r->at + 1] << 8);
+        r->at += 2;
+    }
+
+    return s;
+}
+
+/* version 1's decoding of an nx x ny x (count / nx ny) array of K symbols into sym, plane by
+   plane; with keep, only the elements i with keep[i] (the others are known already); 0, -1 the data
+   ends early, -3 no memory */
+static int lac_decode_planes(unsigned int* sym, size_t nx, size_t ny, size_t count, unsigned int K, const unsigned char* keep, lac_reader* r) {
+    lac_geom g = {0, 0, 0, 0, NULL, NULL};
+    lac_model m;
+    unsigned int* cx = (unsigned int*)malloc((count ? count : 1) * sizeof(unsigned int));
+    size_t* ex = (size_t*)malloc((count ? count : 1) * sizeof(size_t));
+    size_t t, j;
+    int err = 0;
+
+    if (!cx || !ex || lac_geom_init(&g, nx, ny, count)) {
+        free(cx);
+        free(ex);
+        lac_geom_free(&g);
+        return -3;
+    }
+
+    if (lac_model_init(&m, K)) {
+        lac_model_free(&m);
+        free(cx);
+        free(ex);
+        lac_geom_free(&g);
+        return -3;
+    }
+
+    for (t = 0; t < g.nplane && !err; t++) {
+        size_t nin = 0, q;
+
+        for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
+            size_t e = g.order[j];
+            unsigned int l, u, f;
+            long long c, s;
+
+            if (keep && !keep[e]) {
+                continue;
+            }
+
+            lac_context(&g, sym, e, &l, &u, &f);
+            c = lac_ctx(&m, l, u, f);
+
+            if (c < 0) {
+                err = -3;
+                break;
+            }
+
+            lac_table(&m, (size_t)c, t);
+            s = lac_read(r, m.freq + (size_t)c * K, m.start + (size_t)c * K, K);
+
+            if (s < 0) {
+                err = -1;
+                break;
+            }
+
+            sym[e] = (unsigned int)s;
+            cx[nin] = (unsigned int)c;
+            ex[nin++] = e;
+        }
+
+        for (q = 0; q < nin && !err; q++) {
+            if (lac_add(&m, cx[q], sym[ex[q]], t)) {
+                err = -3;
+            }
+        }
+
+        lac_settle(&m);
+    }
+
+    lac_model_free(&m);
+    free(cx);
+    free(ex);
+    lac_geom_free(&g);
+    return err;
+}
+
+/**
+ * @brief slabelac: decompress a version-2 stream into its elements' bytes (*out malloc'ed)
+ * @return 0, -1 a malformed stream, -3 no memory
+ */
+int zmat_slabelac_decode(const unsigned char* p, size_t n, unsigned char** out, size_t* outlen) {
+    size_t at = 1, i, nb[3], nblocks = 0, bx, by, bz, q, x, y, z, nz;
+    unsigned long long es, nx, ny, count, K, v, bits = 0;
+    unsigned long long* values = NULL;
+    unsigned int* sym = NULL, *block = NULL;
+    unsigned char* o = NULL, *keep = NULL;
+    lac_reader r = {p, n, 0, 0, 0, NULL};
+    int err = 0;
+
+    *out = NULL;
+    *outlen = 0;
+
+    if (n < 1 || p[0] != 2 || lac_getvarint(p, n, &at, &es) || lac_getvarint(p, n, &at, &nx) || lac_getvarint(p, n, &at, &ny) ||
+            lac_getvarint(p, n, &at, &count) || lac_getvarint(p, n, &at, &K)) {
+        return -1;
+    }
+
+    if ((es != 1 && es != 2 && es != 4 && es != 8) || nx == 0 || ny == 0 || nx > (1ULL << 40) || ny > (1ULL << 40) ||
+            (count && count % (nx * ny)) || K > LAC_MAXSYM || (count && K == 0) || count > (1ULL << 56) / es ||
+            n - at < K * es) {
+        return -1;
+    }
+
+    values = (unsigned long long*)malloc((K ? (size_t)K : 1) * sizeof(unsigned long long));
+    o = (unsigned char*)malloc(count ? (size_t)(count * es) : 1);
+    sym = (unsigned int*)calloc(count ? (size_t)count : 1, sizeof(unsigned int));
+
+    if (!values || !o || !sym) {
+        err = -3;
+        goto done;
+    }
+
+    for (i = 0; i < (size_t)K; i++) {
+        values[i] = lac_value(p + at, (int)es);
+        at += (size_t)es;
+    }
+
+    if (K > 1 && count) {
+        nz = (size_t)(count / (nx * ny));
+
+        if (lac_getvarint(p, n, &at, &bits) || bits > 6) {
+            err = -1;
+            goto done;
+        }
+
+        slac_grid((size_t)nx, (size_t)ny, nz, (unsigned int)bits, nb);
+        nblocks = nb[0] * nb[1] * nb[2];
+
+        if (lac_getvarint(p, n, &at, &v) || v == 0 || v > count + nblocks || (n - at) / 4 < v) {
+            err = -1;
+            goto done;
+        }
+
+        r.N = (size_t)v;
+        r.state = (unsigned long long*)malloc(r.N * sizeof(unsigned long long));
+        block = (unsigned int*)malloc(nblocks * sizeof(unsigned int));
+        keep = (unsigned char*)malloc((size_t)count);
+
+        if (!r.state || !block || !keep) {
+            err = -3;
+            goto done;
+        }
+
+        for (i = 0; i < r.N; i++) {
+            r.state[i] = lac_value(p + at, 4);
+            at += 4;
+        }
+
+        r.at = at;
+
+        /* the block pass: version 1 over the block grid, K + 1 symbols */
+        err = lac_decode_planes(block, nb[0], nb[1], nblocks, (unsigned int)K + 1, NULL, &r);
+
+        if (err) {
+            goto done;
+        }
+
+        /* the single-label blocks' elements */
+        for (q = 0, bz = 0; bz < nb[2]; bz++) {
+            for (by = 0; by < nb[1]; by++) {
+                for (bx = 0; bx < nb[0]; bx++, q++) {
+                    size_t x1 = (bx + 1) << bits, y1 = (by + 1) << bits, z1 = (bz + 1) << bits;
+
+                    if (block[q] == K) {
+                        continue;
+                    }
+
+                    x1 = x1 < nx ? x1 : (size_t)nx;
+                    y1 = y1 < ny ? y1 : (size_t)ny;
+                    z1 = z1 < nz ? z1 : nz;
+
+                    for (z = bz << bits; z < z1; z++) {
+                        for (y = by << bits; y < y1; y++) {
+                            for (x = bx << bits; x < x1; x++) {
+                                sym[(z * ny + y) * nx + x] = block[q];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* then the mixed blocks' elements, in version 1's order */
+        slac_keep((size_t)nx, (size_t)ny, nz, (unsigned int)bits, nb, block, (unsigned int)K, keep);
+        err = lac_decode_planes(sym, (size_t)nx, (size_t)ny, (size_t)count, (unsigned int)K, keep, &r);
+
+        if (err) {
+            goto done;
+        }
+    }
+
+    for (i = 0; i < (size_t)count; i++) {
+        unsigned long long xv = K ? values[sym[i]] : 0;
+        int k;
+
+        for (k = 0; k < (int)es; k++) {
+            o[i * es + k] = (unsigned char)(xv >> (8 * k));
+        }
+    }
+
+done:
+    free(values);
+    free(r.state);
+    free(sym);
+    free(block);
+    free(keep);
 
     if (err) {
         free(o);
