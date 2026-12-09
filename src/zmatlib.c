@@ -2432,9 +2432,10 @@ static void* lzip_compress_chunk(void* arg) {
             c->out    = tmp;
             c->out[4] = 1;    /* version 1 */
 
-            /* write member_size as little-endian uint64 */
+            /* write member_size as little-endian uint64: widen first, since a 32-bit
+             * size_t shifted by 32 or more is undefined */
             for (k = 0; k < 8; k++) {
-                c->out[c->outLen + k] = (unsigned char)(v1_size >> (8 * k));
+                c->out[c->outLen + k] = (unsigned char)((unsigned long long)v1_size >> (8 * k));
             }
 
             c->outLen = v1_size;
