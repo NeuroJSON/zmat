@@ -113,12 +113,13 @@ jobs:
           if [ "$RUNNER_OS" == "Windows" ]; then
               export PATH="$PWD/octave/octave-10.3.0-w64-64/mingw64/bin":$PATH
           fi
-          octave-cli --eval "addpath(pwd);cd test;run_zmat_test;cd ../example;demo_zmat_basic;zmat_speedbench"
+          octave-cli --eval "addpath(pwd);cd test;run_zmat_test;run_zmat_unittest;cd ../example;demo_zmat_basic;zmat_speedbench"
       - name: Run octave test
         if: ${{ runner.os == 'Linux' }}
         run: |
           octave-cli --version
           valgrind octave-cli --eval "addpath(pwd);cd test;run_zmat_test;cd ../example;demo_zmat_basic"
+          octave-cli --eval "addpath(pwd);cd test;run_zmat_unittest"
           octave-cli --eval "addpath(pwd);cd example;zmat_speedbench"
       - name: Rebuild the Linux release mex for glibc 2.17 (manylinux2014)
         if: ${{ matrix.os == 'ubuntu-22.04' }}

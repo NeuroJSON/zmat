@@ -16,6 +16,9 @@ catch ME
     if (ischar(expected) && ~isempty(strfind(ME.message, expected)))
         fprintf(1, 'Testing exception %s: ok\n\toutput:''%s''\n', testname, ME.message);
     else
+        if (~ischar(expected))
+            expected = mat2str(expected);   % (a numeric expectation: the call was not meant to fail)
+        end
         warning('Test exception %s: failed: expected ''%s'', obtained ''%s''', testname, expected, ME.message);
     end
     return
