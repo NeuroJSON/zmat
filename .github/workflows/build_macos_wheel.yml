@@ -15,20 +15,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-15-intel, macos-14]
+        os: [macos-15-intel, macos-15]
         python_version: ['3.7', '3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
         exclude:
-          - os: macos-14
+          - os: macos-15
             python_version: '3.7'
-          - os: macos-14
+          - os: macos-15
             python_version: '3.8'
-          - os: macos-14
+          - os: macos-15
             python_version: '3.9'
     outputs:
       perform_pypi_upload: ${{ steps.perform_pypi_upload_check.outputs.perform_pypi_upload }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: 'recursive'
       - name: Set up Python
@@ -45,6 +45,12 @@ jobs:
           else
             echo "Building for Intel (x86_64)"
           fi
+          # the oldest macOS the wheel runs on, as mcxcl's: otherwise the runner's own (15) goes into
+          # the binaries and the wheel tag; 11.0 is the first macOS on arm64
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then OSVER=11.0; else OSVER=10.15; fi
+          echo "MACOSX_DEPLOYMENT_TARGET=$OSVER" >> $GITHUB_ENV
+          echo "_PYTHON_HOST_PLATFORM=macosx-$OSVER-$ARCH" >> $GITHUB_ENV
       - name: Build wheel
         run: |
           cd python/
@@ -101,7 +107,7 @@ jobs:
       - name: Download Wheels from Build Job
         uses: actions/download-artifact@v4
         with:
-          pattern: macos-wheels-macos-14-*
+          pattern: macos-wheels-macos-15-*
           merge-multiple: true
           path: dist/
       - name: Upload packages to PyPI
