@@ -8,7 +8,7 @@ jobs:
     strategy:
       # tested octave versions: ubuntu-22.04 = 5.2, ubuntu-22.04 = 6.4, macos-13 = 8.1, windows-2022 = 8.3
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-14, windows-2022]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -16,7 +16,7 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: 'recursive'
       - name: Install dependencies
@@ -34,6 +34,13 @@ jobs:
             echo 'C:\msys64\mingw64\bin' >> $GITHUB_PATH
             echo "$PWD/octave/octave-10.3.0-w64-64/mingw64/bin" >> $GITHUB_PATH
           fi
+      - name: Set the oldest macOS the mex files run on (macOS only)
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          # clang otherwise records the runner's macOS as the oldest the mex files start on; 11.0 is
+          # the first macOS on arm64, 10.15 the oldest the macos-15 Xcode targets for x86_64
+          if [ "$(uname -m)" = "arm64" ]; then T=11.0; else T=10.15; fi
+          echo "MACOSX_DEPLOYMENT_TARGET=$T" >> $GITHUB_ENV
       - name: Build static library
         run: |
           which gcc
@@ -149,7 +156,7 @@ jobs:
             zip -FSr --symlink packages/zmat-octave-${{ env.RELEASE_TAG }}.zip zmat
           fi
       - name: Upload zmat package
-        if: ${{ matrix.os == 'ubuntu-22.04' || matrix.os == 'macos-15-intel' || matrix.os == 'macos-14' || matrix.os == 'windows-2022' }}
+        if: ${{ matrix.os == 'ubuntu-22.04' || matrix.os == 'macos-15-intel' || matrix.os == 'macos-15' || matrix.os == 'windows-2022' }}
         uses: actions/upload-artifact@v4
         with:
           name: all-zmat-octave-${{ env.RELEASE_TAG }}
@@ -159,7 +166,7 @@ jobs:
     name: MATLAB test
     strategy:
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-14, windows-2022]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-15, windows-2022]
     defaults:
       run:
         shell: bash
@@ -167,7 +174,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: 'recursive'
       - name: Install gcc-12
@@ -183,6 +190,13 @@ jobs:
         uses: matlab-actions/setup-matlab@v2
         with:
           release: R2023b
+      - name: Set the oldest macOS the mex files run on (macOS only)
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          # clang otherwise records the runner's macOS as the oldest the mex files start on; 11.0 is
+          # the first macOS on arm64, 10.15 the oldest the macos-15 Xcode targets for x86_64
+          if [ "$(uname -m)" = "arm64" ]; then T=11.0; else T=10.15; fi
+          echo "MACOSX_DEPLOYMENT_TARGET=$T" >> $GITHUB_ENV
       - name: Build .mltbx package
         if: ${{ matrix.os == 'ubuntu-22.04' }}
         uses: matlab-actions/run-command@v2
@@ -262,7 +276,7 @@ jobs:
             zip -FSr --symlink packages/zmat-matlab-${{ env.RELEASE_TAG }}.zip zmat
           fi
       - name: Upload zmat package
-        if: ${{ matrix.os == 'ubuntu-22.04' || matrix.os == 'macos-15-intel' || matrix.os == 'macos-14' || matrix.os == 'windows-2022' }}
+        if: ${{ matrix.os == 'ubuntu-22.04' || matrix.os == 'macos-15-intel' || matrix.os == 'macos-15' || matrix.os == 'windows-2022' }}
         uses: actions/upload-artifact@v4
         with:
           name: all-zmat-matlab-${{ env.RELEASE_TAG }}
