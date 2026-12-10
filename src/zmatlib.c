@@ -2917,10 +2917,29 @@ static void lac_context(const lac_geom* g, const unsigned int* sym, size_t i, un
     *f = (i >= g->nx * g->ny) ? sym[i - g->nx * g->ny] : 0;
 }
 
+/* a context's counts for a large alphabet: only the symbols whose count is not 1 (a count of
+   1 stays 1 when halved), ascending; its table: those symbols (and the one given the rounding
+   rest) with their frequencies and their starts' excess over d per symbol before them */
+#ifndef LAC_SPARSE_K
+    #define LAC_SPARSE_K 256        /* alphabets larger than this keep sparse counts */
+#endif
+
+typedef struct {
+    unsigned int n, cap;            /* symbols counted */
+    unsigned int* sym;
+    unsigned long long* cnt;
+    unsigned int tn, tcap;          /* table entries */
+    unsigned int* tsym;
+    unsigned int* tfr;
+    unsigned long long* texc;
+    unsigned int d;                 /* the frequency of every other symbol */
+} lac_row;
+
 /* the adaptive counts of the contexts met so far, their per-plane tables */
 typedef struct {
     unsigned int k;
     size_t nctx, cap;
+    lac_row* rows;                  /* one per context (k > LAC_SPARSE_K), else: */
     unsigned long long* counts;     /* k per context */
     unsigned int* freq;             /* k per context */
     unsigned int* start;            /* k per context */
@@ -2938,6 +2957,14 @@ static int lac_model_init(lac_model* m, unsigned int k) {
     unsigned long long ids = (unsigned long long)k * k * k;
     memset(m, 0, sizeof(*m));
     m->k = k;
+
+    if (k > LAC_SPARSE_K) {
+        m->rows = (lac_row*)malloc(sizeof(lac_row));   /* (grown with the contexts) */
+
+        if (!m->rows) {
+            return -1;
+        }
+    }
 
     if (ids <= (1u << 22)) {
         size_t i;
@@ -2964,6 +2991,17 @@ static int lac_model_init(lac_model* m, unsigned int k) {
 }
 
 static void lac_model_free(lac_model* m) {
+    size_t c;
+
+    for (c = 0; m->rows && c < m->nctx; c++) {
+        free(m->rows[c].sym);
+        free(m->rows[c].cnt);
+        free(m->rows[c].tsym);
+        free(m->rows[c].tfr);
+        free(m->rows[c].texc);
+    }
+
+    free(m->rows);
     free(m->counts);
     free(m->freq);
     free(m->start);
@@ -3014,6 +3052,53 @@ static int lac_hash_grow(lac_model* m) {
     return 0;
 }
 
+/* a sparse row: symbol s's count (1 + inc when not counted before) raised by inc; -1: no memory */
+static int lac_row_add(lac_row* r, unsigned int s, unsigned long long inc) {
+    unsigned int lo = 0, hi = r->n;
+
+    while (lo < hi) {
+        unsigned int mid = (lo + hi) / 2;
+
+        if (r->sym[mid] < s) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo < r->n && r->sym[lo] == s) {
+        r->cnt[lo] += inc;
+        return 0;
+    }
+
+    if (r->n == r->cap) {
+        unsigned int cap = r->cap ? r->cap * 2 : 4;
+        unsigned int* a = (unsigned int*)realloc(r->sym, cap * sizeof(unsigned int));
+        unsigned long long* b;
+
+        if (!a) {
+            return -1;
+        }
+
+        r->sym = a;
+        b = (unsigned long long*)realloc(r->cnt, cap * sizeof(unsigned long long));
+
+        if (!b) {
+            return -1;
+        }
+
+        r->cnt = b;
+        r->cap = cap;
+    }
+
+    memmove(r->sym + lo + 1, r->sym + lo, (r->n - lo) * sizeof(unsigned int));
+    memmove(r->cnt + lo + 1, r->cnt + lo, (r->n - lo) * sizeof(unsigned long long));
+    r->sym[lo] = s;
+    r->cnt[lo] = 1 + inc;
+    r->n++;
+    return 0;
+}
+
 /* the index of context (l, u, f), made (counts 1, plus the votes) when first met; -1: no memory */
 static long long lac_ctx(lac_model* m, unsigned int l, unsigned int u, unsigned int f) {
     unsigned long long id = ((unsigned long long)l * m->k + u) * m->k + f;
@@ -3039,7 +3124,31 @@ static long long lac_ctx(lac_model* m, unsigned int l, unsigned int u, unsigned 
         }
     }
 
-    if (m->nctx == m->cap) {
+    if (m->nctx == m->cap && m->k > LAC_SPARSE_K) {
+        size_t cap = m->cap ? m->cap * 2 : 1024;
+        void *a = realloc(m->rows, cap * sizeof(lac_row)), *d, *e;
+
+        if (!a) {
+            return -1;
+        }
+
+        m->rows = (lac_row*)a;
+        d = realloc(m->stamp, cap * sizeof(size_t));
+
+        if (!d) {
+            return -1;
+        }
+
+        m->stamp = (size_t*)d;
+        e = realloc(m->touch, cap * sizeof(size_t));
+
+        if (!e) {
+            return -1;
+        }
+
+        m->touch = (size_t*)e;
+        m->cap = cap;
+    } else if (m->nctx == m->cap) {
         size_t cap = m->cap ? m->cap * 2 : 1024;
         void *a = realloc(m->counts, cap * m->k * sizeof(unsigned long long)), *b, *cc, *d, *e;
 
@@ -3080,15 +3189,25 @@ static long long lac_ctx(lac_model* m, unsigned int l, unsigned int u, unsigned 
     }
 
     c = m->nctx++;
-    row = m->counts + c * m->k;
 
-    for (s = 0; s < m->k; s++) {
-        row[s] = 1;
+    if (m->rows) {
+        lac_row* r = m->rows + c;
+        memset(r, 0, sizeof(*r));
+
+        if (lac_row_add(r, l, LAC_VOTE) || lac_row_add(r, u, LAC_VOTE) || lac_row_add(r, f, LAC_VOTE)) {
+            return -1;
+        }
+    } else {
+        row = m->counts + c * m->k;
+
+        for (s = 0; s < m->k; s++) {
+            row[s] = 1;
+        }
+
+        row[l] += LAC_VOTE;
+        row[u] += LAC_VOTE;
+        row[f] += LAC_VOTE;
     }
-
-    row[l] += LAC_VOTE;
-    row[u] += LAC_VOTE;
-    row[f] += LAC_VOTE;
     m->stamp[c] = 0;
     m->touch[c] = 0;
 
@@ -3106,19 +3225,160 @@ static long long lac_ctx(lac_model* m, unsigned int l, unsigned int u, unsigned 
     return (long long)c;
 }
 
-/* context c's quantized table for plane t (once per plane) */
-static void lac_table(lac_model* m, size_t c, size_t t) {
-    const unsigned long long* row = m->counts + c * m->k;
-    unsigned int* fr = m->freq + c * m->k;
-    unsigned int* st = m->start + c * m->k;
+/* a sparse row's table: the same frequencies as the dense table below, for its counted
+   symbols and the symbol given the rounding rest; d for every other symbol; -1: no memory */
+static int lac_row_table(lac_row* r, unsigned int k) {
+    unsigned long long tot = (unsigned long long)(k - r->n), sum, d, mx = 1, exc = 0;
+    unsigned int i, big = 0, bigi = r->n, at;
+
+    for (i = 0; i < r->n; i++) {
+        tot += r->cnt[i];
+    }
+
+    /* the first symbol of the largest count: symbol 0 when every count is 1 */
+    for (i = 0; i < r->n; i++) {
+        if (r->cnt[i] > mx) {
+            mx = r->cnt[i];
+            big = r->sym[i];
+            bigi = i;
+        }
+    }
+
+    if (bigi == r->n && r->n && r->sym[0] == 0) {
+        bigi = 0;   /* symbol 0, the big one, is counted (with 1) */
+    }
+
+    if (r->n + 1 > r->tcap) {
+        unsigned int cap = r->cap + 1;
+        unsigned int* a = (unsigned int*)realloc(r->tsym, cap * sizeof(unsigned int));
+        unsigned int* b;
+        unsigned long long* e;
+
+        if (!a) {
+            return -1;
+        }
+
+        r->tsym = a;
+        b = (unsigned int*)realloc(r->tfr, cap * sizeof(unsigned int));
+
+        if (!b) {
+            return -1;
+        }
+
+        r->tfr = b;
+        e = (unsigned long long*)realloc(r->texc, cap * sizeof(unsigned long long));
+
+        if (!e) {
+            return -1;
+        }
+
+        r->texc = e;
+        r->tcap = cap;
+    }
+
+    d = 1 + (LAC_M - k) / tot;
+    r->d = (unsigned int)d;
+    sum = (unsigned long long)(k - r->n) * d;     /* the uncounted symbols */
+    at = 0;
+
+    if (bigi == r->n) {
+        r->tsym[at] = 0;    /* symbol 0, uncounted, takes the rounding rest: an entry of its own */
+        r->tfr[at++] = (unsigned int)d;
+    }
+
+    for (i = 0; i < r->n; i++) {
+        r->tsym[at] = r->sym[i];
+        r->tfr[at] = (unsigned int)(1 + r->cnt[i] * (LAC_M - k) / tot);
+        sum += r->tfr[at++];
+    }
+
+    r->tn = at;
+
+    for (i = 0; i < r->tn; i++) {
+        if (r->tsym[i] == big) {
+            r->tfr[i] += (unsigned int)(LAC_M - sum);
+        }
+
+        r->texc[i] = exc;
+        exc += r->tfr[i] - d;
+    }
+
+    return 0;
+}
+
+/* the frequency and start of symbol s in sparse row r's table */
+static void lac_row_fs(const lac_row* r, unsigned int s, unsigned int* f, unsigned int* st) {
+    unsigned int lo = 0, hi = r->tn;
+
+    while (lo < hi) {
+        unsigned int mid = (lo + hi) / 2;
+
+        if (r->tsym[mid] < s) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    *st = (unsigned int)((unsigned long long)s * r->d + (lo < r->tn ? r->texc[lo] : (r->tn ? r->texc[r->tn - 1] + r->tfr[r->tn - 1] - r->d : 0)));
+    *f = (lo < r->tn && r->tsym[lo] == s) ? r->tfr[lo] : r->d;
+}
+
+/* the symbol whose interval in sparse row r's table holds slot */
+static unsigned int lac_row_find(const lac_row* r, unsigned int k, unsigned int slot) {
+    unsigned int lo = 0, hi = r->tn, b;
+    unsigned long long base;
+
+    /* the last table entry starting at or before slot */
+    while (lo < hi) {
+        unsigned int mid = (lo + hi) / 2;
+
+        if ((unsigned long long)r->tsym[mid] * r->d + r->texc[mid] <= slot) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo == 0) {
+        b = 0;
+        base = 0;
+    } else {
+        unsigned long long s0 = (unsigned long long)r->tsym[lo - 1] * r->d + r->texc[lo - 1];
+
+        if (slot < s0 + r->tfr[lo - 1]) {
+            return r->tsym[lo - 1];
+        }
+
+        b = r->tsym[lo - 1] + 1;
+        base = s0 + r->tfr[lo - 1];
+    }
+
+    b += (unsigned int)((slot - base) / r->d);
+    return b < k ? b : k - 1;
+}
+
+/* context c's quantized table for plane t (once per plane); -1: no memory */
+static int lac_table(lac_model* m, size_t c, size_t t) {
+    const unsigned long long* row;
+    unsigned int* fr;
+    unsigned int* st;
     unsigned long long tot = 0, sum = 0;
     unsigned int s, big = 0, acc = 0;
 
     if (m->stamp[c] == t + 1) {
-        return;
+        return 0;
     }
 
     m->stamp[c] = t + 1;
+
+    if (m->rows) {
+        return lac_row_table(m->rows + c, m->k);
+    }
+
+    row = m->counts + c * m->k;
+    fr = m->freq + c * m->k;
+    st = m->start + c * m->k;
 
     for (s = 0; s < m->k; s++) {
         tot += row[s];
@@ -3136,10 +3396,52 @@ static void lac_table(lac_model* m, size_t c, size_t t) {
         st[s] = acc;
         acc += fr[s];
     }
+
+    return 0;
+}
+
+/* symbol s's frequency and start in context c's table */
+static void lac_fs(const lac_model* m, size_t c, unsigned int s, unsigned int* f, unsigned int* st) {
+    if (m->rows) {
+        lac_row_fs(m->rows + c, s, f, st);
+    } else {
+        *f = m->freq[c * m->k + s];
+        *st = m->start[c * m->k + s];
+    }
+}
+
+/* the symbol of context c's table whose interval holds slot, its frequency and start */
+static unsigned int lac_find(const lac_model* m, size_t c, unsigned int slot, unsigned int* f, unsigned int* st) {
+    unsigned int s = 0;
+
+    if (m->rows) {
+        s = lac_row_find(m->rows + c, m->k, slot);
+        lac_row_fs(m->rows + c, s, f, st);
+        return s;
+    }
+
+    {
+        const unsigned int* sr = m->start + c * m->k;
+
+        while (s + 1 < m->k && sr[s + 1] <= slot) {
+            s++;
+        }
+
+        *f = m->freq[c * m->k + s];
+        *st = sr[s];
+    }
+
+    return s;
 }
 
 static int lac_add(lac_model* m, size_t c, unsigned int s, size_t t) {
-    m->counts[c * m->k + s] += LAC_INC;
+    if (m->rows) {
+        if (lac_row_add(m->rows + c, s, LAC_INC)) {
+            return -1;
+        }
+    } else {
+        m->counts[c * m->k + s] += LAC_INC;
+    }
 
     if (m->touch[c] != t + 1) {
         m->touch[c] = t + 1;
@@ -3166,7 +3468,33 @@ static int lac_add(lac_model* m, size_t c, unsigned int s, size_t t) {
 static void lac_settle(lac_model* m) {
     size_t q;
 
-    for (q = 0; q < m->ntouched; q++) {
+    for (q = 0; q < m->ntouched && m->rows; q++) {
+        lac_row* r = m->rows + m->touched[q];
+
+        for (;;) {
+            unsigned long long tot = (unsigned long long)(m->k - r->n), was = 0;
+            unsigned int i;
+
+            for (i = 0; i < r->n; i++) {
+                tot += r->cnt[i];
+            }
+
+            if (tot <= LAC_LIMIT) {
+                break;
+            }
+
+            for (i = 0; i < r->n; i++) {
+                was += r->cnt[i] > 1;
+                r->cnt[i] = (r->cnt[i] + 1) >> 1;
+            }
+
+            if (!was) {
+                break;  /* every count is 1: nothing left to halve (k = 65536) */
+            }
+        }
+    }
+
+    for (q = 0; q < m->ntouched && !m->rows; q++) {
         unsigned long long* row = m->counts + (size_t)m->touched[q] * m->k;
 
         for (;;) {
@@ -3177,8 +3505,8 @@ static void lac_settle(lac_model* m) {
                 tot += row[s];
             }
 
-            if (tot <= LAC_LIMIT) {
-                break;
+            if (tot <= LAC_LIMIT || tot == m->k) {
+                break;  /* (every count 1, k = 65536: nothing left to halve) */
             }
 
             for (s = 0; s < m->k; s++) {
@@ -3360,14 +3688,12 @@ int zmat_labelac_encode(const unsigned char* p, size_t n, int es, size_t nx, siz
             lac_context(&g, sym, e, &l, &u, &f);
             c = lac_ctx(&m, l, u, f);
 
-            if (c < 0) {
+            if (c < 0 || lac_table(&m, (size_t)c, t)) {
                 err = -3;
                 goto done;
             }
 
-            lac_table(&m, (size_t)c, t);
-            fq[j] = m.freq[(size_t)c * K + s];
-            st[j] = m.start[(size_t)c * K + s];
+            lac_fs(&m, (size_t)c, s, fq + j, st + j);
             cx[j] = (unsigned int)c;
         }
 
@@ -3533,29 +3859,21 @@ int zmat_labelac_decode(const unsigned char* p, size_t n, unsigned char** out, s
         for (t = 0; t < g.nplane; t++) {
             for (j = g.plane[t]; j < g.plane[t + 1]; j++) {
                 size_t e = g.order[j];
-                unsigned int l, u, f, s = 0, slot;
-                const unsigned int *fr, *sr;
+                unsigned int l, u, f, s = 0, slot, fr, sr;
                 unsigned long long* x;
                 long long c;
                 lac_context(&g, sym, e, &l, &u, &f);
                 c = lac_ctx(&m, l, u, f);
 
-                if (c < 0) {
+                if (c < 0 || lac_table(&m, (size_t)c, t)) {
                     err = -3;
                     goto done;
                 }
 
-                lac_table(&m, (size_t)c, t);
-                fr = m.freq + (size_t)c * K;
-                sr = m.start + (size_t)c * K;
                 x = state + j % N;
                 slot = (unsigned int)(*x & 0xFFFF);
-
-                while (s + 1 < K && sr[s + 1] <= slot) {
-                    s++;
-                }
-
-                *x = fr[s] * (*x >> 16) + slot - sr[s];
+                s = lac_find(&m, (size_t)c, slot, &fr, &sr);
+                *x = fr * (*x >> 16) + slot - sr;
 
                 if (*x < LAC_LOW) {
                     if (at + 2 > n) {
@@ -3805,14 +4123,12 @@ static int lac_pass_planes(const unsigned int* sym, size_t nx, size_t ny, size_t
             lac_context(&g, sym, e, &l, &u, &f);
             c = lac_ctx(&m, l, u, f);
 
-            if (c < 0) {
+            if (c < 0 || lac_table(&m, (size_t)c, t)) {
                 err = -3;
                 break;
             }
 
-            lac_table(&m, (size_t)c, t);
-            fq[*pos] = m.freq[(size_t)c * K + s];
-            st[*pos] = m.start[(size_t)c * K + s];
+            lac_fs(&m, (size_t)c, s, fq + *pos, st + *pos);
             cx[*pos - base] = (unsigned int)c;
             ex[*pos - base] = e;
             (*pos)++;
@@ -4027,16 +4343,13 @@ typedef struct {
     unsigned long long* state;
 } lac_reader;
 
-/* the next position's symbol with table fr, sr of K symbols; -1: the data ends early */
-static long long lac_read(lac_reader* r, const unsigned int* fr, const unsigned int* sr, unsigned int K) {
+/* the next position's symbol in context c's table; -1: the data ends early */
+static long long lac_read(lac_reader* r, const lac_model* m, size_t c) {
     unsigned long long* x = r->state + r->j++ % r->N;
-    unsigned int slot = (unsigned int)(*x & 0xFFFF), s = 0;
+    unsigned int slot = (unsigned int)(*x & 0xFFFF), fr, sr, s;
 
-    while (s + 1 < K && sr[s + 1] <= slot) {
-        s++;
-    }
-
-    *x = fr[s] * (*x >> 16) + slot - sr[s];
+    s = lac_find(m, c, slot, &fr, &sr);
+    *x = fr * (*x >> 16) + slot - sr;
 
     if (*x < LAC_LOW) {
         if (r->at + 2 > r->n) {
@@ -4091,13 +4404,12 @@ static int lac_decode_planes(unsigned int* sym, size_t nx, size_t ny, size_t cou
             lac_context(&g, sym, e, &l, &u, &f);
             c = lac_ctx(&m, l, u, f);
 
-            if (c < 0) {
+            if (c < 0 || lac_table(&m, (size_t)c, t)) {
                 err = -3;
                 break;
             }
 
-            lac_table(&m, (size_t)c, t);
-            s = lac_read(r, m.freq + (size_t)c * K, m.start + (size_t)c * K, K);
+            s = lac_read(r, &m, (size_t)c);
 
             if (s < 0) {
                 err = -1;
