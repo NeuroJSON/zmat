@@ -171,8 +171,8 @@ elseif (isoctave)
         specialtype = 'diagonal';
     elseif (strcmp(tinfo, 'permutation matrix'))
         specialtype = 'permutation';
-    elseif (strcmp(tinfo, 'range'))
-        specialtype = 'range';
+    elseif (any(strcmp(tinfo, {'range', 'double_range'})) && ~isempty(input))
+        specialtype = 'range';      % ('double_range' from Octave 7; an empty range is stored as is)
     end
 end
 

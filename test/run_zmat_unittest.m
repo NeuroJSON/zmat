@@ -563,7 +563,7 @@ if (~isempty(strfind(typeinfo(r0), 'range')))
     catch
         ok = false;
     end
-    known('the empty range 1:0', ok, 'a range is stored as [start step count] from its first element');
+    check('the empty range 1:0', ok);
 end
 end
 
