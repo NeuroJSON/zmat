@@ -723,6 +723,12 @@ class TestZmatBenchmark(unittest.TestCase):
 class TestZmatLabelac(unittest.TestCase):
     """labelac: label arrays (the bytes jdai, pyjdata and jsonlab write for the same arrays)"""
 
+    def setUp(self):
+        try:
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+
     MASK = [[1 if v > 18 else 0 for v in row] for row in [[35, 1, 6, 26, 19, 24], [3, 32, 7, 21, 23, 25], [31, 9, 2, 22, 27, 20],
                                                            [8, 28, 33, 17, 10, 15], [30, 5, 34, 12, 14, 16], [4, 36, 29, 13, 18, 11]]]
 

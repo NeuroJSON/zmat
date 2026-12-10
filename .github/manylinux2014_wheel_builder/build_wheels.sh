@@ -26,6 +26,7 @@ for PYBIN in /opt/python/cp3{7,8,9,10,11,12,13,14}*/bin/; do
         # Run unit tests — install only the wheel we just built
         BUILT_WHEEL=$(ls tmpwheels/zmat-*.whl | head -1)
         "${PYBIN}/pip" install "$BUILT_WHEEL"
+        "${PYBIN}/pip" install --only-binary=:all: numpy || echo "no numpy wheel: its tests are skipped"
         "${PYBIN}/python" -m unittest discover -s tests -v
         "${PYBIN}/pip" uninstall -y zmat
 

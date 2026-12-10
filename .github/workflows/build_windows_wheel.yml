@@ -40,6 +40,7 @@ jobs:
         run: |
           cd python/
           pip install dist/*.whl
+          pip install --only-binary=:all: numpy || echo "no numpy wheel: its tests are skipped"
           python -m unittest discover -s tests -v
       - name: Check If the Build Version Exists on PyPI
         id: perform_pypi_upload_check

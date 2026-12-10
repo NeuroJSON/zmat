@@ -55,6 +55,7 @@ jobs:
         run: |
           cd python/
           pip install dist/*.whl
+          pip install --only-binary=:all: numpy || echo "no numpy wheel: its tests are skipped"
           python -m unittest discover -s tests -v
       - name: Show dynamic library dependencies
         run: |
