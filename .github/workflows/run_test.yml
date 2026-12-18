@@ -7,8 +7,10 @@ jobs:
     name: Octave tests
     strategy:
       # tested octave versions: ubuntu-22.04 = 5.2, ubuntu-22.04 = 6.4, macos-13 = 8.1, windows-2022 = 8.3
+      # no macos-15-intel: Homebrew has no Octave bottles for Intel macOS (Tier 3 since 2026-09), and
+      # building Octave from source there takes hours and fails; the MATLAB job still covers Intel macOS
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-15, windows-2022]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
